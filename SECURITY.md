@@ -111,40 +111,45 @@ descriptor.
 
 ## Accepted advisories
 
-The allowlist names individual advisory IDs, never a whole module, so a new
-advisory fails the build until someone decides about it here. Each entry has
-an expiry date, and the gate fails when an entry expires or when its advisory
-gains a fixed version on the listed module.
+No advisory is accepted at present:
+[`hack/vuln-allowlist.txt`](hack/vuln-allowlist.txt) has no entries. An entry
+names one advisory ID, never a whole module, so a new advisory fails the build
+until someone decides about it here. Each entry has an expiry date, and the
+gate fails when an entry expires or when its advisory gains a fixed version on
+the listed module.
 
-| ID | Module | Expires | What it is | Why it is accepted |
-|----|--------|---------|------------|--------------------|
-| [GO-2026-4887](https://pkg.go.dev/vuln/GO-2026-4887) (CVE-2026-34040) | `github.com/docker/docker` v28.5.2 | 2026-12-31 | AuthZ plugin bypass when the Docker daemon receives an oversized request body. | A flaw in the daemon's authorization-plugin path. pgoverlay only runs the Docker **client** to manage its own containers; the vulnerability database attributes the advisory to the whole module, which is why the client symbols are flagged. |
-| [GO-2026-4883](https://pkg.go.dev/vuln/GO-2026-4883) (CVE-2026-33997) | `github.com/docker/docker` v28.5.2 | 2026-12-31 | Off-by-one in the daemon's plugin privilege validation. | Daemon-side plugin installation. pgoverlay runs only the client and installs no plugins. |
+govulncheck reports six `github.com/docker/docker` advisories as present in a
+linked module but not reachable from pgoverlay's code, so they do not gate:
 
-govulncheck also reports three more `github.com/docker/docker` advisories as
-present in a linked module but not reachable from pgoverlay's code, so they do
-not gate: [GO-2026-5617](https://pkg.go.dev/vuln/GO-2026-5617) and
-[GO-2026-5668](https://pkg.go.dev/vuln/GO-2026-5668) (races in the daemon's
-`docker cp` that allow bind-mount redirection and arbitrary file creation) and
-[GO-2026-5746](https://pkg.go.dev/vuln/GO-2026-5746) (the daemon's
-`PUT /containers/{id}/archive` executing a container binary on the host).
-pgoverlay never copies files into or out of a container: branch data reaches a
-container through the OverlayFS mount assembled in its own mount namespace
-(`internal/cow/entrypoint.sh`), and seeding uses `pg_basebackup` against a
-running source.
+- [GO-2026-4887](https://pkg.go.dev/vuln/GO-2026-4887) (CVE-2026-34040),
+  the daemon's authorization plugin bypass, and
+  [GO-2026-4883](https://pkg.go.dev/vuln/GO-2026-4883) (CVE-2026-33997), an
+  off-by-one in its plugin privilege validation. Both were on the allowlist
+  until the vulnerability database narrowed them to the daemon's
+  `pkg/authorization` and `plugin` packages.
+- [GO-2026-5617](https://pkg.go.dev/vuln/GO-2026-5617) and
+  [GO-2026-5668](https://pkg.go.dev/vuln/GO-2026-5668) (races in the daemon's
+  `docker cp` that allow bind-mount redirection and arbitrary file creation)
+  and [GO-2026-5746](https://pkg.go.dev/vuln/GO-2026-5746) (the daemon's
+  `PUT /containers/{id}/archive` executing a container binary on the host).
+- [GO-2026-7067](https://pkg.go.dev/vuln/GO-2026-7067), frame injection into
+  the daemon's encrypted Swarm overlay networks.
 
-### How the allowlist ends
+All six are in the Docker daemon, and pgoverlay only runs the Docker
+**client** to manage its own containers. It also never copies files into or
+out of a container: branch data reaches a container through the OverlayFS
+mount assembled in its own mount namespace (`internal/cow/entrypoint.sh`), and
+seeding uses `pg_basebackup` against a running source.
 
-None of these advisories has a fix on `github.com/docker/docker`, and none
-will: that module path has published nothing since v28.5.2+incompatible, and
-Moby now ships from `github.com/moby/moby/v2` (daemon) and
-`github.com/moby/moby/client` / `github.com/moby/moby/api` (client). The
-client modules are not affected by any of the advisories above. pgoverlay uses
+### The frozen Docker client
+
+The `github.com/docker/docker` module path has published nothing since
+v28.5.2+incompatible, the version pgoverlay uses, and Moby now ships from
+`github.com/moby/moby/v2` (daemon) and `github.com/moby/moby/client` /
+`github.com/moby/moby/api` (client). pgoverlay uses
 `github.com/docker/docker` from one file, `internal/runtime/docker.go`;
-porting it to `github.com/moby/moby/client` removes the module and empties the
-allowlist. The 2026-12-31 expiry is the deadline for that port: past it, the
-`vuln` job fails on its weekly run until the port lands or someone re-reviews
-and re-dates the entries.
+porting it to `github.com/moby/moby/client` removes the module and these
+advisories with it.
 
 ## Dependency updates
 
@@ -156,10 +161,10 @@ are applied by hand, and `make check-toolchain` keeps the Dockerfiles' base
 images from drifting away from it.
 
 Dependabot **alerts** are on. Dependabot **security updates** (a PR per alert)
-are off: every open alert is one of the `github.com/docker/docker` advisories
-above, none has a fixed version on that module path, and each attempt ends in
-`security_update_not_found` and a failed job that can never pass. The alerts
-stay visible on the Security tab, and the `vuln` job keeps gating.
+are off: the `github.com/docker/docker` alerts have no fixed version on that
+module path, and each attempt ends in `security_update_not_found` and a failed
+job that can never pass. The alerts stay visible on the Security tab, and the
+`vuln` job keeps gating.
 
 ## Hardening posture
 
