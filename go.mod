@@ -1,6 +1,6 @@
 module github.com/abd-ulbasit/pgoverlay
 
-go 1.26.6
+go 1.26.12
 
 require (
 	github.com/containerd/errdefs v1.0.0
