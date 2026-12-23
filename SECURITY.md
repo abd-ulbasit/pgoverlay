@@ -151,9 +151,11 @@ The `github.com/docker/docker` module path has published nothing since
 v28.5.2+incompatible, the version pgoverlay uses, and Moby now ships from
 `github.com/moby/moby/v2` (daemon) and `github.com/moby/moby/client` /
 `github.com/moby/moby/api` (client). pgoverlay uses
-`github.com/docker/docker` from one file, `internal/runtime/docker.go`;
-porting it to `github.com/moby/moby/client` removes the module and these
-advisories with it.
+`github.com/docker/docker` in its Docker driver (`docker.go`,
+`docker_volumeroot.go`, `dockercontext.go` and `errors.go` in
+`internal/runtime`) and in tests in `internal/runtime` and `internal/engine`.
+Porting all of them to `github.com/moby/moby/client` and
+`github.com/moby/moby/api` removes the module and these advisories with it.
 
 ## Dependency updates
 
