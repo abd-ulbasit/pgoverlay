@@ -34,19 +34,6 @@ Added:
   it requires `budget_alert_emails`. Changing an existing cluster's root
   volume replaces its node, and with it every hostpath branch.
 
-Changed:
-
-- Built with Go 1.26.12, now also the minimum for `go install`, OpenTelemetry
-  v1.47.0 and golang.org/x/net v0.64.0. govulncheck found advisories in the
-  v1.0.0 binaries and images: in the standard library (Go 1.26.6), in
-  OpenTelemetry (GO-2026-6974) and in x/net's HTTP/2 and IDNA code.
-- The govulncheck allowlist is empty: GO-2026-4887 and GO-2026-4883 are no
-  longer reachable now that the vulnerability database names only Docker
-  daemon packages for them.
-- The musl toolchain that builds the lazyrw shim and `pgoverlay-du` is held to
-  upstream package versions, not to one Alpine build. The committed binaries
-  are unchanged.
-
 Documentation:
 
 - [What masking leaves behind](docs/security.md#what-masking-leaves-behind)
@@ -54,6 +41,32 @@ Documentation:
   and ADR-13 (the chart's first-run defaults).
 - The EKS, GitHub App, Kubernetes and HA guides keep secrets out of
   `helm --set`, and the EKS upgrade no longer uses `-auto-approve`.
+
+## v1.0.1 (2026-12-24)
+
+A security patch release. The v1.0.0 binaries and images contain code that
+govulncheck reports as affected by published advisories: in the Go standard
+library (Go 1.26.6), in OpenTelemetry (GO-2026-6974) and in x/net's HTTP/2 and
+IDNA code. This release is built with the fixed versions. pgoverlay's own
+features and behaviour are unchanged, so upgrading means replacing the binaries
+or moving the image tag.
+
+A scanner run against the release binaries, which are stripped of symbols,
+still lists six `github.com/docker/docker` advisories. All six are in the
+Docker daemon and have no fixed version; see
+[SECURITY.md](SECURITY.md#supply-chain-scanning).
+
+Changed:
+
+- Built with Go 1.26.12, now also the minimum for `go install`, OpenTelemetry
+  v1.47.0 and golang.org/x/net v0.64.0.
+- The govulncheck allowlist is empty: GO-2026-4887 and GO-2026-4883 are no
+  longer reachable now that the vulnerability database names only Docker
+  daemon packages for them.
+- The musl toolchain that builds the lazyrw shim and `pgoverlay-du` is held to
+  upstream package versions, not to one Alpine build. The committed binaries
+  are unchanged.
+- The Helm chart is version 1.0.1 and pulls the `v1.0.1` images by default.
 
 ## v1.0.0 (2026-09-29)
 
