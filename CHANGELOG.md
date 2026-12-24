@@ -4,20 +4,26 @@ Notable changes to pgoverlay. Each release's GitHub page also lists every
 commit since the previous tag. Upgrading from a release candidate:
 [docs/upgrading.md](docs/upgrading.md).
 
-## Unreleased
+## v1.0.1 (2026-12-24)
+
+A security patch release. The v1.0.0 binaries and images contain code that
+govulncheck reports as affected by published advisories: in the Go standard
+library (Go 1.26.6), in OpenTelemetry (GO-2026-6974) and in x/net's HTTP/2 and
+IDNA code. This release is built with the fixed versions. pgoverlay's own
+features and behaviour are unchanged, so upgrading means replacing the binaries
+or moving the image tag.
 
 Changed:
 
 - Built with Go 1.26.12, now also the minimum for `go install`, OpenTelemetry
-  v1.47.0 and golang.org/x/net v0.64.0. govulncheck found advisories in the
-  v1.0.0 binaries and images: in the standard library (Go 1.26.6), in
-  OpenTelemetry (GO-2026-6974) and in x/net's HTTP/2 and IDNA code.
+  v1.47.0 and golang.org/x/net v0.64.0.
 - The govulncheck allowlist is empty: GO-2026-4887 and GO-2026-4883 are no
   longer reachable now that the vulnerability database names only Docker
   daemon packages for them.
 - The musl toolchain that builds the lazyrw shim and `pgoverlay-du` is held to
   upstream package versions, not to one Alpine build. The committed binaries
   are unchanged.
+- The Helm chart is version 1.0.1 and pulls the `v1.0.1` images by default.
 
 ## v1.0.0 (2026-09-29)
 
