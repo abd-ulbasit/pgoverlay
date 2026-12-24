@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
         -X github.com/abd-ulbasit/pgoverlay/internal/version.Date=${DATE}" \
       -o /pgoverlay-github ./cmd/pgoverlay-github
 
-FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # See Dockerfile: image.source is what links the GHCR package back to this repo.
 LABEL org.opencontainers.image.source="https://github.com/abd-ulbasit/pgoverlay" \
       org.opencontainers.image.description="pgoverlay ghook — a Postgres branch per pull request" \
