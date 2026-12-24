@@ -4,6 +4,21 @@ Notable changes to pgoverlay. Each release's GitHub page also lists every
 commit since the previous tag. Upgrading from a release candidate:
 [docs/upgrading.md](docs/upgrading.md).
 
+## Unreleased
+
+Changed:
+
+- Built with Go 1.26.12, now also the minimum for `go install`, OpenTelemetry
+  v1.47.0 and golang.org/x/net v0.64.0. govulncheck found advisories in the
+  v1.0.0 binaries and images: in the standard library (Go 1.26.6), in
+  OpenTelemetry (GO-2026-6974) and in x/net's HTTP/2 and IDNA code.
+- The govulncheck allowlist is empty: GO-2026-4887 and GO-2026-4883 are no
+  longer reachable now that the vulnerability database names only Docker
+  daemon packages for them.
+- The musl toolchain that builds the lazyrw shim and `pgoverlay-du` is held to
+  upstream package versions, not to one Alpine build. The committed binaries
+  are unchanged.
+
 ## v1.0.0 (2026-09-29)
 
 ### True copy-on-write ([#49](https://github.com/abd-ulbasit/pgoverlay/issues/49))
