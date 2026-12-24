@@ -13,6 +13,11 @@ IDNA code. This release is built with the fixed versions. pgoverlay's own
 features and behaviour are unchanged, so upgrading means replacing the binaries
 or moving the image tag.
 
+A scanner run against the release binaries, which are stripped of symbols,
+still lists six `github.com/docker/docker` advisories. All six are in the
+Docker daemon and have no fixed version; see
+[SECURITY.md](SECURITY.md#supply-chain-scanning).
+
 Changed:
 
 - Built with Go 1.26.12, now also the minimum for `go install`, OpenTelemetry
