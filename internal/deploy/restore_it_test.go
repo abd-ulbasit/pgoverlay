@@ -37,6 +37,14 @@ func testRestoreFromBackup(t *testing.T, kc, base string) {
 		exec.Command("kubectl", "--kubeconfig", kc, "delete", "namespace", ns, "--ignore-not-found", "--wait=false").Run()
 	})
 	dumpOnFailure(t, kc, ns)
+	t.Cleanup(func() {
+		for _, pod := range []string{"prod", "s3"} {
+			if t.Failed() {
+				out, err := exec.Command("kubectl", "--kubeconfig", kc, "-n", ns, "logs", pod, "--tail=100").CombinedOutput()
+				t.Logf("=== log of %s (err=%v) ===\n%s", pod, err, out)
+			}
+		}
+	})
 
 	env := []string{
 		"WALG_S3_PREFIX=s3://backups/walg",
@@ -107,17 +115,18 @@ psql -xc "SELECT * FROM pg_stat_archiver"; exit 1`, upTo-99, upTo))
 		t.Helper()
 		return kubectl(helmNS, "exec", "-q", "pgoverlay-br-"+branch, "--", "psql", "-U", "postgres", "-h", "/var/run/postgresql", "-Atqc", sql)
 	}
-	// branch creates a branch, expects the first n events in it and tries to
-	// get WAL of its own into the repository.
+	// branch creates a branch, expects the first n events in it and the
+	// repository as it was. A branch has no credentials, so the repository
+	// would not show that it tries to archive: archive_mode does.
 	branch := func(name string, n int) {
 		t.Helper()
 		pgb("branch", "create", name, "--from", "restored")
 		if got, want := query(name, "SELECT count(*), max(id) FROM events"), fmt.Sprintf("%d|%d", n, n); got != want {
 			t.Errorf("branch %s: count and last event are %s, want %s", name, got, want)
 		}
-		query(name, "CREATE TABLE junk AS SELECT 1 AS x")
-		query(name, "SELECT pg_switch_wal()")
-		time.Sleep(3 * time.Second) // an archiver would have sent it by now
+		if got := query(name, "SHOW archive_mode"); got != "off" {
+			t.Errorf("branch %s: archive_mode is %s, want off", name, got)
+		}
 		if now := objects(); !slices.Equal(now, repo) {
 			t.Errorf("the repository changed:\nbefore:\n%s\nafter:\n%s", strings.Join(repo, "\n"), strings.Join(now, "\n"))
 		}
