@@ -47,11 +47,16 @@ var (
 	// spelledOutRes find the usual ways to give an option or variable a
 	// value that is a literal, not a $VARIABLE or a command's output:
 	// NAME=value, name = value and --name value, and "name": "value" in JSON.
+	// They capture the name and the value.
 	spelledOutRes = []*regexp.Regexp{
-		regexp.MustCompile(`(?:^|[^\w${-])-{0,2}([A-Za-z_][\w-]*)\s*=\s*[\\"']*[^\s\\"'$%` + "`" + `=]`),
-		regexp.MustCompile(`--([A-Za-z][\w-]*)\s+["']?[^\s"'$` + "`" + `|&;>-]`),
-		regexp.MustCompile(`([A-Za-z_][\w-]*)\\?["']\s*:\s*\\?["'][^"'$%\\]`),
+		regexp.MustCompile(`(?:^|[^\w${-])-{0,2}([A-Za-z_][\w-]*)\s*=\s*[\\"']*([^\s\\"'$%` + "`" + `=][^\s\\"';|&)]*)`),
+		regexp.MustCompile(`--([A-Za-z][\w-]*)\s+["']?([^\s"'$` + "`" + `|&;>-][^\s"';|&)]*)`),
+		regexp.MustCompile(`([A-Za-z_][\w-]*)\\?["']\s*:\s*\\?["']([^"'$%\\][^"'\\]*)`),
 	}
+	// notSecretValueRe matches what stands in for a secret: the path of the
+	// file that holds it (--repo1-gcs-key=/etc/gcs.json), or the choice of a
+	// method (barman's --azure-credential, ssh -o PasswordAuthentication=no).
+	notSecretValueRe = regexp.MustCompile(`^((/[\w.@-]+)+|yes|no|on|off|true|false|none|default|azure-cli|managed-identity)$`)
 	// urlPasswordRe finds scheme://user:password@host with a literal password.
 	urlPasswordRe = regexp.MustCompile(`://[^/\s:@]*:[^$\s@/][^\s@/]*@`)
 )
@@ -97,7 +102,7 @@ func (s SeedRestoreSpec) Validate() error {
 	}
 	for _, re := range spelledOutRes {
 		for _, m := range re.FindAllStringSubmatch(s.Command, -1) {
-			if isSecretName(m[1]) {
+			if isSecretName(m[1]) && !notSecretValueRe.MatchString(m[2]) {
 				return spelledOut(m[1])
 			}
 		}
@@ -141,9 +146,10 @@ func spelledOut(what string) error {
 //     chose a timeline ($t/timeline is absent then), or if the file is the
 //     backup's own, which Postgres asks for and does without.
 //
-// An archive that stopped answering, a command that hangs ($PGB_SETTLE_STALL
-// seconds; timeout then exits 124, busybox's 143) and a gap are errors: exit
-// 200. Otherwise the file is not in the
+// An archive that stopped answering, a gap, a look-up that was killed and a
+// command that hangs are errors: exit 200. A hang is $PGB_SETTLE_STALL
+// seconds; timeout then exits 124, busybox's 143, and 137 if only a kill
+// ended the command. Otherwise the file is not in the
 // archive, which is how every "newest point" restore ends, and the command's
 // own exit status is passed on. $t/ended then records that. The search for a
 // later segment writes a dot for each fetch, because the settle takes a log
@@ -162,17 +168,23 @@ const fetchWALScript = `t=${0%/*} probe=pg_wal/.pgoverlay/probe
 mark=$(printf '\001')
 exec 3>&2
 run() {
-  code=0
-  timeout "$PGB_SETTLE_STALL" sh -c "$(sed -e "s/%%/$mark/g" -e "s|%f|$1|g" -e "s|%p|$2|g" -e "s|%r|$restart|g" -e "s/$mark/%/g" "$t/restore_command")" 3>&- || code=$?
-  case $code in 124 | 143)
-    echo "pgoverlay: restore_command did not finish within $PGB_SETTLE_STALL seconds for $1" >&3
-    exit 200 ;;
+  code=0 from=$(date +%s)
+  timeout -k 5 "$PGB_SETTLE_STALL" sh -c "$(sed -e "s/%%/$mark/g" -e "s|%f|$1|g" -e "s|%p|$2|g" -e "s|%r|$restart|g" -e "s/$mark/%/g" "$t/restore_command")" 3>&- || code=$?
+  case $code in 124 | 137 | 143)
+    if [ $(( $(date +%s) - from )) -ge "$PGB_SETTLE_STALL" ]; then
+      echo "pgoverlay: restore_command did not finish within $PGB_SETTLE_STALL seconds for $1" >&3
+      exit 200
+    fi ;;
   esac
   return "$code"
 }
 there() {
   got=0
   run "$1" "$probe" >/dev/null 2>&1 || got=$?
+  if [ "$got" -gt 125 ]; then
+    echo "pgoverlay: restore_command was killed or could not run (exit $got) for $1" >&3
+    exit 200
+  fi
   if [ ! -s "$probe" ]; then got=1; fi
   if [ -e "$probe" ]; then rm -f "$probe"; fi
   return "$got"

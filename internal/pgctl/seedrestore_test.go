@@ -48,6 +48,11 @@ func TestSeedRestoreSpecValidate(t *testing.T) {
 			"the restore command spells out WALG_LIBSODIUM_KEY"},
 		{"an option and a space", func(s *SeedRestoreSpec) { s.Command = "pgbackrest --repo1-s3-key-secret abc restore" },
 			"the restore command spells out repo1-s3-key-secret"},
+		{"a value with a slash", func(s *SeedRestoreSpec) { s.Command = "pgbackrest --repo1-s3-key-secret=/a+b/c= restore" },
+			"the restore command spells out repo1-s3-key-secret"},
+		{"after harmless ones", func(s *SeedRestoreSpec) {
+			s.Command = "pgbackrest --repo1-gcs-key=/k.json --repo2-azure-key=abc restore"
+		}, "the restore command spells out repo2-azure-key"},
 		{"a line of a config file", func(s *SeedRestoreSpec) { s.Command = `printf "repo1-s3-key-secret = abc\n" > /tmp/p.conf` },
 			"the restore command spells out repo1-s3-key-secret"},
 		{"JSON", func(s *SeedRestoreSpec) { s.Command = `echo '{"AWS_SECRET_ACCESS_KEY": "abc"}' > /tmp/walg.json` },
@@ -91,6 +96,10 @@ func TestSeedRestoreSpecValidateAccepts(t *testing.T) {
 		`tool --no-password restore; tool --password "$PW" restore; tool --token $(cat /tmp/token) restore`,
 		`printf '{"AWS_SECRET_ACCESS_KEY": "%s"}' "$KEY" > /tmp/walg.json`,
 		`curl "https://backup:$PW@backups/base.tar" | tar x -C "$PGDATA"`,
+		`pgbackrest --repo1-type=gcs --repo1-gcs-key=/etc/pgbackrest/gcs-key.json restore`,
+		`echo "repo1-gcs-key=/tmp/gcs.json" > /tmp/pgbackrest.conf; pgbackrest --config=/tmp/pgbackrest.conf restore`,
+		`barman-cloud-restore --azure-credential managed-identity az://c main latest "$PGDATA"`,
+		`scp -o PasswordAuthentication=no -r backup@host:/base/. "$PGDATA"`,
 	} {
 		s := validRestore()
 		s.Command = command

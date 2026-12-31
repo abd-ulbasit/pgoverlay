@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -146,15 +147,25 @@ func addTimeoutStub(t *testing.T, stubs string) {
 	if _, err := exec.LookPath("timeout"); err == nil {
 		return
 	}
+	writeTimeoutStub(t, stubs, 124)
+}
+
+// writeTimeoutStub writes a timeout -k KILL_AFTER LIMIT COMMAND... that exits
+// with status when the time is up (busybox's says 143, not 124), and with 137
+// when it takes a kill.
+func writeTimeoutStub(t *testing.T, stubs string, status int) {
+	t.Helper()
 	const body = `#!/bin/sh
 exec perl -e '
-my $limit = shift; my $pid = fork;
+shift; my $grace = shift; my $limit = shift; my $pid = fork;
 if (!$pid) { setpgrp; exec @ARGV; exit 127 }
-$SIG{ALRM} = sub { kill -15, $pid; waitpid $pid, 0; exit 124 };
+$SIG{ALRM} = sub {
+  $SIG{ALRM} = sub { kill -9, $pid; waitpid $pid, 0; exit 137 };
+  kill -15, $pid; alarm $grace; waitpid $pid, 0; exit STATUS };
 alarm $limit; waitpid $pid, 0;
-exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
+exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' -- "$@"
 `
-	if err := os.WriteFile(filepath.Join(stubs, "timeout"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(stubs, "timeout"), []byte(strings.ReplaceAll(body, "STATUS", strconv.Itoa(status))), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }

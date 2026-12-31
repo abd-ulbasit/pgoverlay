@@ -135,6 +135,11 @@ was archived. Existing branches keep what they have. The environment is not
 stored, so pass the file every time. (A repository that needs no environment:
 `--no-password`.) To restore to another time, add another source.
 
+A server refuses a second refresh of a source while one runs. Without a server,
+do not let two refreshes of one source overlap, in cron for example: the second
+one fails, but the first then runs without the claim that keeps a clean-up away
+from its volume.
+
 ## The archive is only read
 
 A restored data directory says "I am production": its settings archive WAL into
