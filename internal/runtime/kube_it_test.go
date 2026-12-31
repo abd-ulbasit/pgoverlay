@@ -151,14 +151,19 @@ func TestKubeHelperEnvThroughSecret(t *testing.T) {
 	half := len(pw) / 2
 	out, err := drv.RunHelper(ctx, rt.HelperSpec{
 		Image: "alpine:3.21",
-		Cmd:   []string{"sh", "-c", `test "$PGPASSWORD" = "` + pw[:half] + `""` + pw[half:] + `" && echo env-ok`},
-		Env:   []string{"PGPASSWORD=" + pw},
+		Cmd: []string{"sh", "-c", `test "$PGPASSWORD" = "` + pw[:half] + `""` + pw[half:] + `" && echo env-ok
+PGPASSWORD() { echo command-substitution; }
+echo "$(PGPASSWORD)" '$$'`},
+		Env: []string{"PGPASSWORD=" + pw},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "env-ok") {
 		t.Fatalf("helper did not receive its environment: %q", out)
+	}
+	if !strings.Contains(out, "command-substitution $$") {
+		t.Errorf("the kubelet changed the helper's command: %q", out)
 	}
 	w.Stop()
 	for spec := range seen {

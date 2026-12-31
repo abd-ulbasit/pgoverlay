@@ -102,6 +102,12 @@ func TestBuildHelperPod(t *testing.T) {
 	if ref == nil || ref.SecretKeyRef == nil || ref.SecretKeyRef.Name != pod.Name || ref.SecretKeyRef.Key != "PGPASSWORD" {
 		t.Errorf("PGPASSWORD source = %+v, want secretKeyRef %s/PGPASSWORD", ref, pod.Name)
 	}
+	// The kubelet turns $$ into $ and $(NAME) into the variable's value.
+	literal := buildHelperPod(pod.ObjectMeta, &hostPathStorage{}, HelperSpec{Image: "postgres:17",
+		Cmd: []string{"sh", "-c", `echo $$ $(PGPASSWORD) "$1"`}})
+	if got, want := literal.Spec.Containers[0].Command[2], `echo $$$$ $$(PGPASSWORD) "$$1"`; got != want {
+		t.Errorf("Command[2] = %s, want %s: the kubelet would change the command", got, want)
+	}
 	sc := c.SecurityContext
 	if sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != 999 {
 		t.Fatalf("SecurityContext = %+v, want RunAsUser 999 for user postgres", sc)
