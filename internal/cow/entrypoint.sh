@@ -36,13 +36,18 @@ lazyrw_upper=pgoverlay-lazyrw-selftest-upper
 # before, the old fd keeps reading the lower file, and a backend holding a
 # read-only fd would read stale pages after another backend's first write.
 # The group's stdin is that read-only fd: it is opened before the group runs.
+# The write is a function because bash 5.2 (/bin/sh on RHEL 10) runs $(...) from
+# its own reprint of the text, which turns 1<>file into <>file.
+lazyrw_selftest_write() {
+  printf %s "$lazyrw_upper" 1<>"$1"
+}
 lazyrw_selftest() {
   st=$lazyrw_selftest_dir
   rm -rf "$st" || :
   mkdir -p "$st/lower" "$st/upper" "$st/work" "$st/merged" || return 1
   printf %s "$lazyrw_lower" > "$st/lower/f" || return 1
   mount -t overlay overlay -o "lowerdir=$st/lower,upperdir=$st/upper,workdir=$st/work" "$st/merged" || return 1
-  got=$({ printf %s "$lazyrw_upper" 1<>"$st/merged/f" && cat; } <"$st/merged/f") || got=
+  got=$({ lazyrw_selftest_write "$st/merged/f" && cat; } <"$st/merged/f") || got=
   umount "$st/merged" || :
   rm -rf "$st" || :
   [ "$got" = "$lazyrw_upper" ]

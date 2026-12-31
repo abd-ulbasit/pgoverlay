@@ -40,6 +40,8 @@ type entrypointEnv struct {
 	builds []string
 	// noRunas leaves gosu out of the sandbox.
 	noRunas bool
+	// shell runs the script (default sh).
+	shell string
 }
 
 // runEntrypoint runs script with the default sandbox (see runEntrypointWith)
@@ -59,9 +61,12 @@ func runEntrypoint(t *testing.T, script, pgdata string) []string {
 // of starting anything.
 func runEntrypointWith(t *testing.T, script, pgdata string, o entrypointEnv) entrypointRun {
 	t.Helper()
-	sh, err := exec.LookPath("sh")
+	if o.shell == "" {
+		o.shell = "sh"
+	}
+	sh, err := exec.LookPath(o.shell)
 	if err != nil {
-		t.Skip("no sh")
+		t.Skip("no " + o.shell)
 	}
 	root := t.TempDir()
 	out := t.TempDir()
@@ -337,6 +342,20 @@ func TestEntrypointLazyRWPicksTheImagesBuild(t *testing.T) {
 				t.Errorf("the self-test left its scratch dir behind (stat err %v)", err)
 			}
 		})
+	}
+}
+
+// Images whose /bin/sh is bash (RHEL, for example) must not fail the
+// kernel self-test on a kernel that passes it. bash 5.2 runs a command
+// substitution from its own reprint of the text, which turns 1<>file into
+// <>file: with the self-test's write inside $(...) it hit descriptor 0, the
+// file kept its old contents and every branch fell back to eager.
+func TestEntrypointLazyRWSelftestUnderBash(t *testing.T) {
+	run := runEntrypointWith(t, EntrypointScript, pgdataWith(t, "17"), entrypointEnv{
+		shell: "bash", good: []string{LazyRWGlibcX86_64},
+	})
+	if len(run.cowMode) == 0 || run.cowMode[0] != CowModeLazyRW {
+		t.Fatalf("cow-mode under bash = %q, want lazyrw; stderr:\n%s", run.cowMode, run.stderr)
 	}
 }
 

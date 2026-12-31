@@ -34,6 +34,12 @@ Added:
   it requires `budget_alert_emails`. Changing an existing cluster's root
   volume replaces its node, and with it every hostpath branch.
 
+Fixed:
+
+- lazyrw's kernel self-test no longer fails falsely when the branch image's
+  `/bin/sh` is bash 5.2 (RHEL 10, for example), which left every branch of
+  such an image copying whole files on read.
+
 Documentation:
 
 - [What masking leaves behind](docs/security.md#what-masking-leaves-behind)
