@@ -53,6 +53,8 @@ func (a walArchive) run(t *testing.T, args ...string) (exit int, out string) {
 	cmd := exec.Command("sh", append([]string{filepath.Join(a.state, "fetch-wal")}, args...)...)
 	cmd.Dir = a.data
 	cmd.Env = append(os.Environ(), "PGDATA="+a.data, "PGB_SETTLE_STALL=2", "PATH="+a.state+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// some timeouts kill only the shell; what it started keeps the pipe open
+	cmd.WaitDelay = time.Second
 	b, err := cmd.CombinedOutput()
 	if err != nil && cmd.ProcessState == nil {
 		t.Fatal(err)

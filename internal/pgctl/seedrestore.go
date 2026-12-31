@@ -175,9 +175,9 @@ func spelledOut(what string) error {
 //
 // An archive that stopped answering, a gap, a look-up that was killed and a
 // command that hangs ($PGB_SETTLE_STALL seconds) are errors: exit 200. A hang
-// ends with a kill at once: a command can ignore SIGTERM, timeout has no -k in
-// the busybox of Alpine 3.15 and older, and with KILL both kinds of timeout
-// exit 137. Otherwise the file is not in the
+// ends with a kill at once, because a command can ignore SIGTERM and timeout
+// has no -k in the busybox of Alpine 3.15 and older. Its exit status depends
+// on who wrote it (124 or 137), so the clock decides. Otherwise the file is not in the
 // archive, which is how every "newest point" restore ends, and the command's
 // own exit status is passed on. $t/ended then records that. The search for a
 // later segment writes a dot for each fetch, because the settle takes a log
@@ -198,10 +198,12 @@ exec 3>&2
 run() {
   code=0 from=$(date +%s)
   timeout -s KILL "$PGB_SETTLE_STALL" sh -c "$(sed -e "s/%%/$mark/g" -e "s|%f|$1|g" -e "s|%p|$2|g" -e "s|%r|$restart|g" -e "s/$mark/%/g" "$t/restore_command")" 3>&- || code=$?
-  if [ "$code" = 137 ] && [ $(( $(date +%s) - from )) -ge "$PGB_SETTLE_STALL" ]; then
-    echo "pgoverlay: restore_command did not finish within $PGB_SETTLE_STALL seconds for $1" >&3
-    exit 200
-  fi
+  case $code in 124 | 137 | 143)
+    if [ $(( $(date +%s) - from )) -ge "$PGB_SETTLE_STALL" ]; then
+      echo "pgoverlay: restore_command did not finish within $PGB_SETTLE_STALL seconds for $1" >&3
+      exit 200
+    fi ;;
+  esac
   return "$code"
 }
 there() {
