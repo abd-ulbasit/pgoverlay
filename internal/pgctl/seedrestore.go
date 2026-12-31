@@ -44,19 +44,21 @@ var (
 	// targetRe finds the word that a command, script or variable which asks
 	// for a recovery target will hold somewhere.
 	targetRe = regexp.MustCompile(`(?i)target`)
-	// spelledOutRes find the usual ways to give an option or variable a
-	// value that is a literal, not a $VARIABLE or a command's output:
-	// NAME=value, name = value and --name value, and "name": "value" in JSON.
-	// They capture the name and the value.
-	spelledOutRes = []*regexp.Regexp{
-		regexp.MustCompile(`(?:^|[^\w${-])-{0,2}([A-Za-z_][\w-]*)\s*=\s*[\\"']*([^\s\\"'$%` + "`" + `=][^\s\\"';|&)]*)`),
-		regexp.MustCompile(`--([A-Za-z][\w-]*)\s+["']?([^\s"'$` + "`" + `|&;>-][^\s"';|&)]*)`),
-		regexp.MustCompile(`([A-Za-z_][\w-]*)\\?["']\s*:\s*\\?["']([^"'$%\\][^"'\\]*)`),
+	// givenRes find the usual ways to give an option or variable a value, up
+	// to the value: NAME=, name = and --name, and "name": in JSON.
+	givenRes = []*regexp.Regexp{
+		regexp.MustCompile(`(?:^|[^\w${-])-{0,2}([A-Za-z_][\w-]*)\s*=\s*`),
+		regexp.MustCompile(`--([A-Za-z][\w-]*)\s+`),
+		regexp.MustCompile(`([A-Za-z_][\w-]*)\\?["']\s*:\s*`),
 	}
-	// notSecretValueRe matches what stands in for a secret: the path of the
-	// file that holds it (--repo1-gcs-key=/etc/gcs.json), or the choice of a
-	// method (barman's --azure-credential, ssh -o PasswordAuthentication=no).
-	notSecretValueRe = regexp.MustCompile(`^((/[\w.@-]+)+|yes|no|on|off|true|false|none|default|azure-cli|managed-identity)$`)
+	// choiceRe matches values that choose a method (barman's
+	// --azure-credential, ssh -o PasswordAuthentication=no), and pathRe the
+	// path of the file that holds a key (--repo1-gcs-key=/etc/gcs.json).
+	// secretItselfRe names what is never given as a path; an AWS secret can
+	// look like one.
+	choiceRe       = regexp.MustCompile(`^(yes|no|on|off|true|false|none|default|azure-cli|managed-identity)$`)
+	pathRe         = regexp.MustCompile(`^(/[\w.@-]+)+$`)
+	secretItselfRe = regexp.MustCompile(`(?i)secret|passw|passphrase|token|access`)
 	// urlPasswordRe finds scheme://user:password@host with a literal password.
 	urlPasswordRe = regexp.MustCompile(`://[^/\s:@]*:[^$\s@/][^\s@/]*@`)
 )
@@ -100,10 +102,17 @@ func (s SeedRestoreSpec) Validate() error {
 			return fmt.Errorf("%w: the restore command contains the value of %s; the command is stored and shown, so write $%s there instead", ErrInvalidSpec, name, name)
 		}
 	}
-	for _, re := range spelledOutRes {
-		for _, m := range re.FindAllStringSubmatch(s.Command, -1) {
-			if isSecretName(m[1]) && !notSecretValueRe.MatchString(m[2]) {
-				return spelledOut(m[1])
+	for form, re := range givenRes {
+		for _, m := range re.FindAllStringSubmatchIndex(s.Command, -1) {
+			name := s.Command[m[2]:m[3]]
+			value, quoted := literalValue(s.Command[m[1]:])
+			switch {
+			case value == "" || !isSecretName(name) || choiceRe.MatchString(value):
+			case form == 1 && !quoted && value[0] == '-': // the next option
+			case form == 2 && !quoted: // not JSON
+			case pathRe.MatchString(value) && !secretItselfRe.MatchString(name):
+			default:
+				return spelledOut(name)
 			}
 		}
 	}
@@ -111,6 +120,24 @@ func (s SeedRestoreSpec) Validate() error {
 		return spelledOut("the password in a URL")
 	}
 	return nil
+}
+
+// literalValue returns the word of a shell command that s starts with, without
+// its quotes. It is empty if there is none, or if it is not a literal: a
+// $VARIABLE, a command's output, a printf verb, or the second = of a test.
+func literalValue(s string) (value string, quoted bool) {
+	s = strings.TrimPrefix(s, `\`)
+	end := " \t\n;|&()<>\"'\\"
+	if s != "" && (s[0] == '"' || s[0] == '\'') {
+		s, end, quoted = s[1:], s[:1]+`\`, true
+	}
+	if i := strings.IndexAny(s, end); i >= 0 {
+		s = s[:i]
+	}
+	if s != "" && strings.ContainsRune("$`%=", rune(s[0])) {
+		return "", quoted
+	}
+	return s, quoted
 }
 
 func spelledOut(what string) error {
@@ -147,9 +174,10 @@ func spelledOut(what string) error {
 //     backup's own, which Postgres asks for and does without.
 //
 // An archive that stopped answering, a gap, a look-up that was killed and a
-// command that hangs are errors: exit 200. A hang is $PGB_SETTLE_STALL
-// seconds; timeout then exits 124, busybox's 143, and 137 if only a kill
-// ended the command. Otherwise the file is not in the
+// command that hangs ($PGB_SETTLE_STALL seconds) are errors: exit 200. A hang
+// ends with a kill at once: a command can ignore SIGTERM, timeout has no -k in
+// the busybox of Alpine 3.15 and older, and with KILL both kinds of timeout
+// exit 137. Otherwise the file is not in the
 // archive, which is how every "newest point" restore ends, and the command's
 // own exit status is passed on. $t/ended then records that. The search for a
 // later segment writes a dot for each fetch, because the settle takes a log
@@ -169,13 +197,11 @@ mark=$(printf '\001')
 exec 3>&2
 run() {
   code=0 from=$(date +%s)
-  timeout -k 5 "$PGB_SETTLE_STALL" sh -c "$(sed -e "s/%%/$mark/g" -e "s|%f|$1|g" -e "s|%p|$2|g" -e "s|%r|$restart|g" -e "s/$mark/%/g" "$t/restore_command")" 3>&- || code=$?
-  case $code in 124 | 137 | 143)
-    if [ $(( $(date +%s) - from )) -ge "$PGB_SETTLE_STALL" ]; then
-      echo "pgoverlay: restore_command did not finish within $PGB_SETTLE_STALL seconds for $1" >&3
-      exit 200
-    fi ;;
-  esac
+  timeout -s KILL "$PGB_SETTLE_STALL" sh -c "$(sed -e "s/%%/$mark/g" -e "s|%f|$1|g" -e "s|%p|$2|g" -e "s|%r|$restart|g" -e "s/$mark/%/g" "$t/restore_command")" 3>&- || code=$?
+  if [ "$code" = 137 ] && [ $(( $(date +%s) - from )) -ge "$PGB_SETTLE_STALL" ]; then
+    echo "pgoverlay: restore_command did not finish within $PGB_SETTLE_STALL seconds for $1" >&3
+    exit 200
+  fi
   return "$code"
 }
 there() {

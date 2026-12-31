@@ -330,17 +330,12 @@ func TestFetchWALHangs(t *testing.T) {
 		{"a history file", "00000002.history", `perl -e "sleep 60"`, []string{"00000002.history", "x", seg(1)}},
 		{"a later segment", seg(4), `perl -e "sleep 60"`, []string{seg(3), "x", seg(1)}},
 		{"after the replay", seg(3), `perl -e "sleep 60"`, []string{"--after", seg(2)}},
-		{"busybox, the segment", seg(3), `perl -e "sleep 60"`, []string{seg(3), "x", seg(1)}},
-		{"busybox, a later segment", seg(4), `perl -e "sleep 60"`, []string{seg(3), "x", seg(1)}},
 		{"deaf to SIGTERM", seg(3), `trap "" TERM; perl -e "sleep 60"`, []string{seg(3), "x", seg(1)}},
 		{"at the second try", seg(3), `if [ -e tried ]; then perl -e "sleep 60"; fi; : > tried`, []string{seg(3), "x", seg(1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			a := newWALArchive(t, `case %f in `+tc.hangs+`) `+tc.how+` ;; esac; `+cpCommand, 256, seg(1), seg(2))
-			if strings.HasPrefix(tc.name, "busybox") {
-				writeTimeoutStub(t, a.state, 143)
-			}
 			if tc.args[0] != seg(1) {
 				a.run(t, seg(2), "x", seg(1))
 			}
