@@ -10,7 +10,7 @@ repository is read.
 Use it when nothing may connect to production, when you want the data as it was
 at a certain time, or to try your backups for real. It works with any tool that
 can restore a data directory from a shell command. pgBackRest and WAL-G are
-tested.
+tested on Docker, WAL-G on Kubernetes too.
 
 ## Example: pgBackRest
 
