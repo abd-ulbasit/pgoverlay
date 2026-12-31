@@ -56,8 +56,9 @@ half-done operation, and branch operations are bounded by `--stuck-timeout`.
 Notes:
 
 - **Source create and refresh are long requests**: they return once the seed
-  (`pg_basebackup` or `pg_dump`) has finished. The password in the body is
-  used for that seed only; it is never stored or returned.
+  (`pg_basebackup`, `pg_dump` or a backup restore) has finished. The password
+  and `restore_env` in the body are used for that seed only; they are never
+  stored or returned.
 - **Branch create, reset and recover** return once the branch is ready
   (seconds for a plain branch; longer for a large first recovery or masking).
 - **Reset** discards the branch's writes and re-clones it from its base. It
@@ -94,23 +95,32 @@ ignore fields they do not recognise.
 | Field | Default | Meaning |
 |---|---|---|
 | `name` | required | source name: `^[a-z0-9][a-z0-9-]{0,40}$` |
-| `host` | required | source host as reachable **from containers**; blank is rejected |
+| `host` | required, except with `via=restore` | source host as reachable **from containers**; blank is rejected |
 | `port` | `5432` | |
 | `user` | `postgres` | seed user (`REPLICATION` for `basebackup`) |
 | `database` | `postgres` | database recorded for connection strings, and dumped with `via=dump` |
 | `network` | | Docker network to run the seed helper on |
 | `pg_version` | `17` image | source major, `14` to `18`; branches run `postgres:<pg_version>` |
 | `password` | | seed password (empty for trust, peer or certificate auth) |
-| `via` | `basebackup` | `basebackup` or `dump` |
+| `via` | `basebackup` | `basebackup`, `dump` or `restore` ([Seed from a backup](restore.md)); `restore` takes no `host`, `port` or `password` and needs an `image` |
 | `dump_schemas` | whole database | schemas to dump (`via=dump` only; no commas in a pattern) |
 | `image` | `postgres:<pg_version>` | image for the seed helpers and every branch, for extensions, locales or libc, e.g. `postgis/postgis:17-3.5` |
+| `restore_command` | | shell command that restores the backup into `$PGDATA` (`via=restore` only, required there). Stored and returned |
+| `restore_env` | | object of environment variables for that command, e.g. `{"PGBACKREST_STANZA": "main"}` (`via=restore` only). Never stored or returned |
 
 ### `Source`
 
 `name`, `pg_version`, `host`, `port`, `user`, `database`, `network`
 (optional), `via`, `dump_schemas` (optional), `state` (`seeding`, `ready` or
 `failed`), `generation` (bumped by each refresh), `created_at`, `image`
-(optional; absent when the default image is used).
+(optional; absent when the default image is used), `restore_command` and
+`restored_to` (optional; `via=restore` only: the command, and the commit time
+of the last transaction replayed into the current generation).
+
+### `RefreshSourceRequest`
+
+`password`, or for a `via=restore` source `restore_env`; both as in
+`CreateSourceRequest`.
 
 ### `CreateBranchRequest`
 

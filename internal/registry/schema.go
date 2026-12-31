@@ -4,7 +4,7 @@ package registry
 // database at version i to version i+1. Phase 1 shipped with user_version 0
 // and the v1 tables already created, so schemaV1 stays IF NOT EXISTS — it is
 // a no-op on an existing P1 database and a full create on a fresh one.
-var migrations = []string{schemaV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7, migrateV8, migrateV9, migrateV10, migrateV11, migrateV12, migrateV13, migrateV14, migrateV15}
+var migrations = []string{schemaV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7, migrateV8, migrateV9, migrateV10, migrateV11, migrateV12, migrateV13, migrateV14, migrateV15, migrateV16}
 
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS sources (
@@ -243,4 +243,13 @@ CREATE TRIGGER branches_destroyed_forget_password
 BEGIN
   UPDATE branches SET password = '' WHERE id = NEW.id;
 END;
+`
+
+// v16: restore-based seeding (seed_via = 'restore'). restore_command is the
+// user's command that restores a physical backup, run again on every refresh;
+// its environment is never stored. restored_to is the commit time of the last
+// transaction the current generation replayed, so a stale restore is visible.
+const migrateV16 = `
+ALTER TABLE sources ADD COLUMN restore_command TEXT NOT NULL DEFAULT '';
+ALTER TABLE sources ADD COLUMN restored_to TEXT NOT NULL DEFAULT '';
 `

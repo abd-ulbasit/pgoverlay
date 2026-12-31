@@ -113,12 +113,13 @@ func validatePGVersion(v string) error {
 const (
 	SeedViaBasebackup = "basebackup" // pg_basebackup (needs REPLICATION privilege)
 	SeedViaDump       = "dump"       // pg_dump into a fresh initdb'd cluster (managed Postgres)
+	SeedViaRestore    = "restore"    // a physical backup restored by the user's own command
 )
 
 type Source struct {
 	ID, Name, PGVersion, Volume         string
 	ConnHost, ConnUser, ConnDB, Network string
-	SeedVia                             string   // SeedViaBasebackup (default) or SeedViaDump
+	SeedVia                             string   // SeedViaBasebackup (default), SeedViaDump or SeedViaRestore
 	DumpSchemas                         []string // dump mode only: schemas to dump (empty = whole database)
 	ConnPort                            int
 	Generation                          int
@@ -130,6 +131,42 @@ type Source struct {
 	// source's data directory, so the image must carry the same extensions,
 	// locales and libc collation as the source server.
 	Image string
+
+	// RestoreCommand is the shell command a restore source is (re-)seeded
+	// with. The API shows it, so it must hold no secret; those travel in the
+	// environment, which is never stored.
+	RestoreCommand string
+	// RestoredTo is the commit time (RFC 3339) of the last transaction
+	// replayed into the current generation of a restore source; "" when none
+	// was, when it is not known, or for other methods.
+	RestoredTo string
+}
+
+// SourceUpdate records something learned by a seed in the same transaction as
+// the state change that publishes it.
+type SourceUpdate func(*sourceUpdate)
+
+type sourceUpdate struct{ restoredTo *string }
+
+// WithRestoredTo sets sources.restored_to.
+func WithRestoredTo(t string) SourceUpdate {
+	return func(u *sourceUpdate) { u.restoredTo = &t }
+}
+
+// applySourceUpdates writes what updates carry, inside the caller's
+// transaction, so a reader never sees a new seed with the old one's values.
+func applySourceUpdates(tx *sql.Tx, id string, updates []SourceUpdate) error {
+	var u sourceUpdate
+	for _, f := range updates {
+		f(&u)
+	}
+	if u.restoredTo == nil {
+		return nil
+	}
+	if _, err := tx.Exec(`UPDATE sources SET restored_to=? WHERE id=?`, *u.restoredTo, id); err != nil {
+		return fmt.Errorf("record restored_to: %w", err)
+	}
+	return nil
 }
 
 type Branch struct {
@@ -474,10 +511,10 @@ func (r *Registry) CreateSourceCtx(ctx context.Context, s *Source) error {
 		return fmt.Errorf("create source %q: %w", s.Name, err)
 	}
 	_, err = tx.Exec(`INSERT INTO sources
-		(id,name,pg_version,volume,conn_host,conn_port,conn_user,conn_db,network,seed_via,dump_schemas,state,image)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		(id,name,pg_version,volume,conn_host,conn_port,conn_user,conn_db,network,seed_via,dump_schemas,state,image,restore_command)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		s.ID, s.Name, s.PGVersion, s.Volume, s.ConnHost, s.ConnPort, s.ConnUser, s.ConnDB, s.Network,
-		s.SeedVia, strings.Join(s.DumpSchemas, ","), s.State, s.Image)
+		s.SeedVia, strings.Join(s.DumpSchemas, ","), s.State, s.Image, s.RestoreCommand)
 	if isUniqueViolation(err) {
 		var state string
 		if qerr := tx.QueryRow(`SELECT state FROM sources WHERE name=? AND state!='failed'`, s.Name).Scan(&state); qerr != nil {
@@ -543,7 +580,7 @@ func (r *Registry) SetSourceState(id string, to SourceState, reason string) erro
 
 // SetSourceStateCtx is SetSourceState with the actor read from ctx recorded on
 // the transition.
-func (r *Registry) SetSourceStateCtx(ctx context.Context, id string, to SourceState, reason string) error {
+func (r *Registry) SetSourceStateCtx(ctx context.Context, id string, to SourceState, reason string, updates ...SourceUpdate) error {
 	tx, err := r.db.Begin()
 	if err != nil {
 		return err
@@ -569,6 +606,9 @@ func (r *Registry) SetSourceStateCtx(ctx context.Context, id string, to SourceSt
 	} else if n == 0 {
 		return illegalTransition("source", from, string(to))
 	}
+	if err := applySourceUpdates(tx, id, updates); err != nil {
+		return err
+	}
 	if err := journalTx(ctx, tx, "source", id, from, string(to), reason); err != nil {
 		return err
 	}
@@ -586,7 +626,7 @@ func scanSource(row interface{ Scan(...any) error }) (*Source, error) {
 	s := &Source{}
 	var dumpSchemas string
 	err := row.Scan(&s.ID, &s.Name, &s.PGVersion, &s.Volume, &s.ConnHost, &s.ConnPort,
-		&s.ConnUser, &s.ConnDB, &s.Network, &s.SeedVia, &dumpSchemas, &s.State, &s.Generation, &s.CreatedAt, &s.Image)
+		&s.ConnUser, &s.ConnDB, &s.Network, &s.SeedVia, &dumpSchemas, &s.State, &s.Generation, &s.CreatedAt, &s.Image, &s.RestoreCommand, &s.RestoredTo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -596,7 +636,7 @@ func scanSource(row interface{ Scan(...any) error }) (*Source, error) {
 	return s, err
 }
 
-const sourceCols = `id,name,pg_version,volume,conn_host,conn_port,conn_user,conn_db,network,seed_via,dump_schemas,state,generation,created_at,image`
+const sourceCols = `id,name,pg_version,volume,conn_host,conn_port,conn_user,conn_db,network,seed_via,dump_schemas,state,generation,created_at,image,restore_command,restored_to`
 
 func (r *Registry) GetSourceByName(name string) (*Source, error) {
 	// failed rows may share a name with a live retry; prefer the live one
@@ -1194,7 +1234,7 @@ func (r *Registry) BumpSourceGeneration(id, newVolume string) error {
 // from ctx, so a refresh, which changes what every new branch sees, is
 // attributable like any other source mutation. It also clears the source's
 // pending_volume claim on the new generation (see SetSourcePendingVolume).
-func (r *Registry) BumpSourceGenerationCtx(ctx context.Context, id, newVolume string) error {
+func (r *Registry) BumpSourceGenerationCtx(ctx context.Context, id, newVolume string, updates ...SourceUpdate) error {
 	tx, err := r.db.Begin()
 	if err != nil {
 		return err
@@ -1209,6 +1249,9 @@ func (r *Registry) BumpSourceGenerationCtx(ctx context.Context, id, newVolume st
 		return err
 	} else if n == 0 {
 		return ErrNotFound
+	}
+	if err := applySourceUpdates(tx, id, updates); err != nil {
+		return err
 	}
 	var state string
 	var gen int

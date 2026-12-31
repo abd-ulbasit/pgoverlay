@@ -11,6 +11,17 @@ existing install that does not opt in, except as noted.
 
 Added:
 
+- `pgb source add --via restore` seeds a source from a physical backup
+  (pgBackRest, WAL-G or any tool that restores a data directory), replaying
+  its archived WAL to a point in time or to the newest one, without
+  connecting to production; `pgb source refresh` repeats it. New flags
+  `--restore-command` and `--restore-env-file`, API fields `restore_command`,
+  `restore_env` and `restored_to`, and registry schema 16. An outage or a gap
+  in the archive fails the seed instead of ending the replay early, the
+  repository's credentials stay in the one helper that restores, and nothing
+  archives back into the repository or deletes from it, not even through the
+  source's own `archive_cleanup_command`. See [Seed from a
+  backup](docs/restore.md); example images are in `examples/restore`.
 - Helm: `image.digest` and `ghook.image.digest` pull images by digest;
   `limits.maxBranches`, `limits.defaultTTL` and `limits.maxTTL` pass
   branchd's limits; `namespaceLimitRange` gives the runtime-created branch
@@ -33,6 +44,20 @@ Added:
   holds an account-wide budget alarm that is not destroyed with the cluster;
   it requires `budget_alert_emails`. Changing an existing cluster's root
   volume replaces its node, and with it every hostpath branch.
+
+Fixed:
+
+- lazyrw's kernel self-test no longer fails falsely when the branch image's
+  `/bin/sh` is bash 5.2 (RHEL 10, for example), which left every branch of
+  such an image copying whole files on read.
+- The seed settle waits for an archive recovery to end instead of shutting the
+  seed down in the middle of it, promotes at the recovery target, and fails
+  with the server log's tail when the recovery exits or stops moving for ten
+  minutes.
+- On Kubernetes a seed helper's command reaches the container as written. The
+  kubelet used to turn `$$` into `$` and `$(NAME)` into the variable's value.
+- A second `pgb source refresh` of a source is refused while the first one
+  runs in the same server. On a Kubernetes node both wrote into one directory.
 
 Documentation:
 

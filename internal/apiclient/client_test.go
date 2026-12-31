@@ -100,7 +100,10 @@ func TestPathsForNamedResources(t *testing.T) {
 			"GET", "/v1/branches/pr-1", http.StatusOK},
 		{func(c *Client) error { return c.RemoveSource(context.Background(), "main") },
 			"DELETE", "/v1/sources/main", http.StatusNoContent},
-		{func(c *Client) error { _, err := c.RefreshSource(context.Background(), "main", "pw"); return err },
+		{func(c *Client) error {
+			_, err := c.RefreshSource(context.Background(), "main", api.RefreshSourceRequest{Password: "pw"})
+			return err
+		},
 			"POST", "/v1/sources/main/refresh", http.StatusOK},
 		{func(c *Client) error { _, err := c.ListSources(context.Background()); return err },
 			"GET", "/v1/sources", http.StatusOK},

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -127,18 +128,25 @@ func chartImage(t *testing.T) string {
 
 // loadBranchdImage builds the image the chart asks for (see chartImage) and
 // side-loads it into kind.
-// `kind load docker-image` fails with Colima's containerd image store on
-// multi-arch manifests, so export a single-platform archive (same trick as
-// hack/kind-up.sh) and fall back to a plain save for older docker.
 func loadBranchdImage(t *testing.T) {
 	t.Helper()
 	img := chartImage(t)
 	t.Logf("chart asks for image %s; building and side-loading that", img)
 	run(t, "docker", "build", "-t", img, ".")
+	loadImages(t, img)
+}
+
+// loadImages side-loads images of the local docker into kind.
+// `kind load docker-image` fails with Colima's containerd image store on
+// multi-arch manifests, so export a single-platform archive (same trick as
+// hack/kind-up.sh) and fall back to a plain save for older docker.
+func loadImages(t *testing.T, images ...string) {
+	t.Helper()
 	arch := strings.TrimSpace(run(t, "docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"))
-	tar := filepath.Join(t.TempDir(), "branchd.tar")
-	if cmd := exec.Command("docker", "save", "--platform", arch, img, "-o", tar); cmd.Run() != nil {
-		run(t, "docker", "save", img, "-o", tar)
+	tar := filepath.Join(t.TempDir(), "images.tar")
+	save := []string{"save", "-o", tar}
+	if exec.Command("docker", slices.Concat(save, []string{"--platform", arch}, images)...).Run() != nil {
+		run(t, "docker", append(save, images...)...)
 	}
 	run(t, "kind", "load", "image-archive", tar, "--name", kindCluster)
 }
@@ -456,6 +464,9 @@ func TestHelmDeployEndToEnd(t *testing.T) {
 	}
 	if err := client.RemoveSource(ctx, "helm-main"); err != nil {
 		t.Fatalf("remove source: %v", err)
+	}
+	if !t.Run("RestoreFromBackup", func(t *testing.T) { testRestoreFromBackup(t, kc, base) }) {
+		t.FailNow() // before the uninstall below takes the evidence along
 	}
 	if out := strings.TrimSpace(run(t, "kubectl", "--kubeconfig", kc, "-n", helmNS,
 		"get", "pods", "-l", "pgoverlay.managed=true", "-o", "name")); out != "" {

@@ -1,6 +1,6 @@
 # Design decisions (ADRs)
 
-Thirteen decisions that shaped pgoverlay, each recorded in the same four parts:
+Fourteen decisions that shaped pgoverlay, each recorded in the same four parts:
 
 - **Context** — the problem and the competing pressures.
 - **Decision** — what was chosen, and where it lives in the code.
@@ -553,7 +553,7 @@ and checkable:
 
 **Proposed design and migration.**
 
-1. Registry schema v16 adds two source fields, `mask_stage` (`branch`, the
+1. The next registry schema version adds two source fields, `mask_stage` (`branch`, the
    default, or `seed`) and `require_mask` (bool), and `GET /v1/sources`
    reports them with a `mask_scripts` count, which viewers may see. Adding
    fields is allowed within `/v1`.
@@ -642,3 +642,74 @@ v2, flip `rotateBranchCredentials` to `true` (static-environment previews
 then opt back in) and `ghook.requireMask` to `true`; leave the storage mode,
 which depends on what the cluster can do.
 
+---
+
+## ADR-14: Seed from a backup through the user's own restore command
+
+**Context.** Some teams may not connect anything to production, or need the
+data as it was at a certain time. They have backups: a base backup and an
+archive of WAL, in pgBackRest, WAL-G, Barman or a shell script. Three things
+make a seed from one harder than a seed from a server:
+
+- Postgres replays the archive by calling `restore_command`, so the replay
+  needs the network and the repository's credentials, inside the data
+  directory pgoverlay is about to share with every branch.
+- Postgres takes nearly every failure of `restore_command` as "the archive
+  ends here". In a test, an outage in the middle of a restore to the newest
+  point gave a healthy server with 1998 of 5994 rows and no error.
+- The restored files belong to production. They archive into production's
+  repository, and an `archive_cleanup_command` in them deletes from it while
+  the backup is replayed, whatever `archive_mode` says.
+
+**Decision.** The user supplies the image and the restore command
+(`--restore-command`), and the credentials in a file that is passed on and
+forgotten. pgoverlay owns everything after the command
+(`internal/pgctl/seedrestore.go`):
+
+- *One helper* restores, replays and settles. What the command left outside
+  the data directory is still there during the replay, and the credentials
+  exist in one container only.
+- *A wrapper around `restore_command`* (`fetchWALScript`) finds out why a
+  fetch failed and makes an outage, a gap and a missing timeline fatal. The
+  first segment the backup needs is fetched before Postgres starts, so the
+  wrapper always has one that must work.
+- *The target is part of the command.* pgoverlay stays free of any tool's
+  options, a fixed time repeats on refresh, and "newest" moves on. A target
+  that is in effect though the command does not speak of one comes from the
+  source's own configuration and is refused.
+- *`archive_mode` is off three times*: on the settle server's command line,
+  in the seed's files, and on every branch's command line (which was so
+  before). `archive_cleanup_command` and `recovery_end_command` are blank during
+  the replay. The integration test lists the repository before and after, with
+  credentials that may write and delete, and then shows that plain Postgres on
+  the same files does both.
+- *`--seed-settle=off` and tablespaces are refused*, because a branch would
+  need the credentials for the first and a second directory for the other.
+
+**Alternatives considered.**
+
+- *Flags for the repository, the backup and the target time.* Friendlier for
+  one tool, but pgoverlay would have to follow every tool's options and
+  versions. The two example images and the page on
+  [seeding from a backup](restore.md) do that job.
+- *Restore in one helper, settle in the next*, as `pg_basebackup` seeds do.
+  Credentials in two containers, and the command's files are gone in the
+  second.
+- *Standby mode for the replay.* It retries a failed fetch for ever, which
+  handles an outage, but then "newest" never ends.
+- *Stored, encrypted credentials*, so that a refresh needs no file. One more
+  secret at rest, with a wider reach than a branch password. The user passes
+  the file again.
+- *Branch from a backup without restoring it.* The data would be served from
+  the repository. A different project; this one copies the backup once.
+
+DBLab Engine has seeded from WAL-G and pgBackRest for years and can follow the
+archive afterwards. pgoverlay does not follow it; it restores again.
+
+**Consequences / trade-offs.** Any tool works without pgoverlay knowing it, but
+the user has to get a shell command right, and a restore that fails after hours
+starts over. The wrapper costs one shell start per WAL segment and about 100
+extra fetches at the end of the archive. It cannot list an archive, only ask
+for files, so a long gap with little WAL after it (less than an eighth of its
+length) goes unseen. The commit time of the last replayed transaction
+(`restored_to`) is recorded and shown to make that visible.

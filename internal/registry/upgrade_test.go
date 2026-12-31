@@ -15,7 +15,8 @@ const releasedSchemaVersion = 11
 
 // TestMigrateReleasedToLatest upgrades a registry written by the last release
 // (with rows in it) through every later migration and checks each one took:
-// v12's indexes, v13's sources.image, v14's pending_volume claims, and v15's
+// v12's indexes, v13's sources.image, v14's pending_volume claims, v16's
+// restore columns, and v15's
 // entity_name column and index, tombstone clear and trigger.
 func TestMigrateReleasedToLatest(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "released.db")
@@ -64,6 +65,10 @@ func TestMigrateReleasedToLatest(t *testing.T) {
 	}
 	if live, err := r.LiveVolumeSet(); err != nil || !live["pgoverlay-src-main-g2"] || !live["pgoverlay-br-pr-1-rw"] {
 		t.Fatalf("live set after upgrade: %v, %v", live, err)
+	}
+	// v16: the restore columns, empty for existing sources
+	if s.RestoreCommand != "" || s.RestoredTo != "" {
+		t.Fatalf("source after upgrade: restore columns %q, %q", s.RestoreCommand, s.RestoredTo)
 	}
 	// v15: tombstone password cleared, live one kept, history by name works
 	if raw := rawBranchPassword(t, r, "b-dead"); raw != "" {

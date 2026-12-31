@@ -85,6 +85,8 @@ PGPASSWORD=… pgb source add prod --host replica.internal --user repl
 # …or from a managed provider (Supabase/Neon/RDS) that blocks basebackup:
 PGPASSWORD=… pgb source add prod --via dump --dump-schema public \
   --host db.<ref>.supabase.co --user postgres --pg-version 17
+# …or from a pgBackRest or WAL-G backup, without touching production:
+# see Seed from a backup (restore.md)
 
 pgb branch create feature-x --from prod   # ready in ~2s, ~33 MiB to start
 psql "$(pgb connect feature-x)" -c "ALTER TABLE orders ADD COLUMN tag text"

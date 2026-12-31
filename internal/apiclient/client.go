@@ -386,10 +386,10 @@ func (c *Client) RemoveSource(ctx context.Context, name string) error {
 	return c.do(ctx, "DELETE", "/v1/sources/"+url.PathEscape(name), nil, nil)
 }
 
-func (c *Client) RefreshSource(ctx context.Context, name, password string) (*api.Source, error) {
+func (c *Client) RefreshSource(ctx context.Context, name string, req api.RefreshSourceRequest) (*api.Source, error) {
 	var s api.Source
 	if err := c.do(ctx, "POST", "/v1/sources/"+url.PathEscape(name)+"/refresh",
-		api.RefreshSourceRequest{Password: password}, &s); err != nil {
+		req, &s); err != nil {
 		return nil, err
 	}
 	return &s, nil

@@ -50,9 +50,9 @@ func TestV1WireCompat(t *testing.T) {
 	assertKeys(t, "Source", Source{
 		Name: "main", PGVersion: "17", Host: "h", Port: 5432, User: "u", Database: "d",
 		Network: "n", Via: "basebackup", DumpSchemas: []string{"public"}, State: "ready",
-		Generation: 1, CreatedAt: "t",
+		Generation: 1, CreatedAt: "t", RestoreCommand: "c", RestoredTo: "t",
 	}, "name", "pg_version", "host", "port", "user", "database", "network", "via",
-		"dump_schemas", "state", "generation", "created_at")
+		"dump_schemas", "state", "generation", "created_at", "restore_command", "restored_to")
 
 	assertKeys(t, "Token", Token{Name: "ci", Role: "operator", CreatedAt: "t"},
 		"name", "role", "created_at")

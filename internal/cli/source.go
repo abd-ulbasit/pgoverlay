@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/abd-ulbasit/pgoverlay/internal/api"
+	"github.com/abd-ulbasit/pgoverlay/internal/engine"
 	"github.com/abd-ulbasit/pgoverlay/internal/registry"
 )
 
@@ -45,15 +46,56 @@ func passwordFlags(cmd *cobra.Command, env *string, none *bool) {
 	cmd.MarkFlagsMutuallyExclusive("password-env", "no-password")
 }
 
+// restoredNote says how current a restore source's data is, so that a stale
+// restore is visible. Other methods get no note.
+func restoredNote(via, restoredTo string) string {
+	switch {
+	case via != registry.SeedViaRestore:
+		return ""
+	case restoredTo == "":
+		return " (no transaction replayed after the backup)"
+	}
+	return " (recovered up to " + restoredTo + ")"
+}
+
+// restoreEnvFlag reads --restore-env-file when it was passed (nil otherwise).
+func restoreEnvFlag(cmd *cobra.Command, path string) (map[string]string, error) {
+	if !cmd.Flags().Changed("restore-env-file") {
+		return nil, nil
+	}
+	if err := nonEmptyFlag("restore-env-file", path, ""); err != nil {
+		return nil, err
+	}
+	return readEnvFile(path, cmd.ErrOrStderr())
+}
+
+// checkRestoreAddFlags rejects the flags that describe a source server with
+// --via restore, and requires what a restore cannot do without.
+func checkRestoreAddFlags(cmd *cobra.Command, command, image string) error {
+	for _, name := range []string{"host", "port", "password-env", "no-password", "dump-schema"} {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("--%s cannot be used with --via restore: there is no source server to connect to", name)
+		}
+	}
+	if strings.TrimSpace(command) == "" {
+		return fmt.Errorf("--via restore needs --restore-command, the command that restores the backup into $PGDATA")
+	}
+	if strings.TrimSpace(image) == "" {
+		return fmt.Errorf("--via restore needs --image, an image that holds the backup tool and the source's extensions")
+	}
+	return nil
+}
+
 func newSourceAddCmd() *cobra.Command {
 	var host, user, db, network, pgVersion, passwordEnv, via, image string
+	var restoreCommand, restoreEnvFile string
 	var noPassword bool
 	var dumpSchemas []string
 	var port int
 	cmd := &cobra.Command{
 		Use:   "add NAME",
-		Short: "Register a source and seed it from a running Postgres",
-		Long: `Register a source and seed it from a running Postgres.
+		Short: "Register a source and seed it from a running Postgres or a backup",
+		Long: `Register a source and seed it from a running Postgres or a backup.
 
 Seeding methods (--via):
   basebackup  pg_basebackup, a physical copy (default). Needs a user with
@@ -63,34 +105,67 @@ Seeding methods (--via):
               managed Postgres (Supabase, Neon, RDS, Cloud SQL). Optionally
               scoped with repeatable --dump-schema. --pg-version must be >=
               the remote server's major version (pg_dump cannot dump newer
-              servers); branches run on --pg-version.`,
+              servers); branches run on --pg-version.
+  restore     a physical backup restored by --restore-command, with its
+              archived WAL replayed. The source server is never contacted.
+              Needs --image with the backup tool and the source's
+              extensions. The command runs with $PGDATA set to an empty
+              directory and the variables of --restore-env-file, which are
+              not stored: pass the file again on refresh.`,
 		Args: nonEmptyArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// MarkFlagRequired only checks that --host was passed; `--host ""`
-			// (e.g. from an empty $(docker inspect ...)) would otherwise make
-			// pg_basebackup fall back to a local Unix socket.
-			if err := nonEmptyFlag("host", host,
-				"pass the source Postgres host as reachable from branch containers (host.docker.internal for a database on this machine)"); err != nil {
-				return err
+			restore := via == registry.SeedViaRestore
+			if restore {
+				if err := checkRestoreAddFlags(cmd, restoreCommand, image); err != nil {
+					return err
+				}
+			} else {
+				// not MarkFlagRequired: a restore source has no host
+				if !cmd.Flags().Changed("host") {
+					return fmt.Errorf("required flag(s) %q not set", "host")
+				}
+				// `--host ""` (e.g. from an empty $(docker inspect ...))
+				// would otherwise make pg_basebackup fall back to a local
+				// Unix socket.
+				if err := nonEmptyFlag("host", host,
+					"pass the source Postgres host as reachable from branch containers (host.docker.internal for a database on this machine)"); err != nil {
+					return err
+				}
 			}
 			for _, f := range []struct{ name, value string }{{"user", user}, {"database", db}, {"pg-version", pgVersion}} {
 				if err := nonEmptyFlag(f.name, f.value, ""); err != nil {
 					return err
 				}
 			}
-			if err := validPort("port", port); err != nil {
-				return err
+			if !restore {
+				if err := validPort("port", port); err != nil {
+					return err
+				}
 			}
 			// Validated here as well as by the API: in local mode nothing
 			// else checks it, and any value but "dump" used to fall through
 			// to pg_basebackup.
-			if via != registry.SeedViaBasebackup && via != registry.SeedViaDump {
-				return fmt.Errorf("invalid --via %q: want %q or %q", via, registry.SeedViaBasebackup, registry.SeedViaDump)
+			if via != registry.SeedViaBasebackup && via != registry.SeedViaDump && !restore {
+				return fmt.Errorf("invalid --via %q: want %q, %q or %q", via,
+					registry.SeedViaBasebackup, registry.SeedViaDump, registry.SeedViaRestore)
 			}
 			if len(dumpSchemas) > 0 && via != registry.SeedViaDump {
 				return fmt.Errorf("--dump-schema is only valid with --via dump")
 			}
-			password, err := sourcePassword(passwordEnv, noPassword)
+			for _, name := range []string{"restore-command", "restore-env-file"} {
+				if !restore && cmd.Flags().Changed(name) {
+					return fmt.Errorf("--%s is only valid with --via restore", name)
+				}
+			}
+			var password string
+			var env map[string]string
+			var err error
+			if restore {
+				port = 0 // the flag's default means nothing without a server
+				env, err = restoreEnvFlag(cmd, restoreEnvFile)
+			} else {
+				password, err = sourcePassword(passwordEnv, noPassword)
+			}
 			if err != nil {
 				return err
 			}
@@ -99,11 +174,12 @@ Seeding methods (--via):
 					Name: args[0], Host: host, Port: port, User: user,
 					Database: db, Network: network, PGVersion: pgVersion, Password: password,
 					Via: via, DumpSchemas: dumpSchemas, Image: image,
+					RestoreCommand: restoreCommand, RestoreEnv: env,
 				})
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "source %q seeded and ready\n", s.Name)
+				fmt.Fprintf(cmd.OutOrStdout(), "source %q seeded and ready%s\n", s.Name, restoredNote(s.Via, s.RestoredTo))
 				return nil
 			}
 			e, reg, err := open()
@@ -113,25 +189,26 @@ Seeding methods (--via):
 			defer reg.Close()
 			s := &registry.Source{Name: args[0], PGVersion: pgVersion,
 				ConnHost: host, ConnPort: port, ConnUser: user, ConnDB: db, Network: network,
-				SeedVia: via, DumpSchemas: dumpSchemas, Image: image}
-			if err := e.AddSource(cmd.Context(), s, password); err != nil {
+				SeedVia: via, DumpSchemas: dumpSchemas, Image: image, RestoreCommand: restoreCommand}
+			if err := e.AddSource(cmd.Context(), s, password, engine.WithRestoreEnv(env)); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "source %q seeded and ready\n", s.Name)
+			fmt.Fprintf(cmd.OutOrStdout(), "source %q seeded and ready%s\n", s.Name, restoredNote(s.SeedVia, s.RestoredTo))
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&host, "host", "", "source Postgres host (as reachable from containers; use host.docker.internal for a host-local DB)")
+	cmd.Flags().StringVar(&host, "host", "", "source Postgres host (as reachable from containers; use host.docker.internal for a host-local DB); required unless --via restore")
 	cmd.Flags().IntVar(&port, "port", 5432, "source Postgres port")
-	cmd.Flags().StringVar(&user, "user", "postgres", "seed user (REPLICATION privilege for --via basebackup; a normal user suffices for --via dump)")
-	cmd.Flags().StringVar(&db, "database", "postgres", "database name recorded for connection strings (and dumped with --via dump)")
-	cmd.Flags().StringVar(&network, "network", "", "docker network from which the source is reachable")
+	cmd.Flags().StringVar(&user, "user", "postgres", "seed user, and the role branches connect as (REPLICATION privilege for --via basebackup; a normal user suffices for --via dump; must exist in the backup for --via restore)")
+	cmd.Flags().StringVar(&db, "database", "postgres", "database name recorded for connection strings (dumped with --via dump; must exist in the backup for --via restore)")
+	cmd.Flags().StringVar(&network, "network", "", "docker network from which the source, or the backup repository, is reachable")
 	cmd.Flags().StringVar(&pgVersion, "pg-version", "17", "source Postgres major version, 14-18 (branch image must match; with --via dump it must be >= the remote major)")
 	passwordFlags(cmd, &passwordEnv, &noPassword)
-	cmd.Flags().StringVar(&via, "via", registry.SeedViaBasebackup, `seeding method: "basebackup" or "dump" (managed Postgres: Supabase/Neon/RDS)`)
+	cmd.Flags().StringVar(&via, "via", registry.SeedViaBasebackup, `seeding method: "basebackup", "dump" (managed Postgres: Supabase/Neon/RDS) or "restore" (a physical backup)`)
 	cmd.Flags().StringArrayVar(&dumpSchemas, "dump-schema", nil, "schema to dump (repeatable; --via dump only; default: the whole database)")
 	cmd.Flags().StringVar(&image, "image", "", "container image for the seed helpers and every branch (default postgres:<pg-version>); must carry the source's extensions, locales and libc, e.g. postgis/postgis:17-3.5")
-	cmd.MarkFlagRequired("host")
+	cmd.Flags().StringVar(&restoreCommand, "restore-command", "", "shell command that restores the backup into $PGDATA (--via restore only); it is stored and shown, so keep secrets out of it")
+	cmd.Flags().StringVar(&restoreEnvFile, "restore-env-file", "", "file of NAME=value lines with the backup repository's settings and credentials (--via restore only; not stored)")
 	return cmd
 }
 
@@ -305,43 +382,53 @@ func newSourceGetMaskCmd() *cobra.Command {
 }
 
 func newSourceRefreshCmd() *cobra.Command {
-	var passwordEnv string
+	var passwordEnv, restoreEnvFile string
 	var noPassword bool
 	cmd := &cobra.Command{
 		Use:   "refresh NAME",
 		Short: "Re-seed a source into a new generation (existing branches keep their snapshot)",
 		Args:  nonEmptyArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			password, err := sourcePassword(passwordEnv, noPassword)
+			env, err := restoreEnvFlag(cmd, restoreEnvFile)
 			if err != nil {
 				return err
 			}
-			gen := 0
+			// only a restore source takes the file, and it has no password
+			var password string
+			if !cmd.Flags().Changed("restore-env-file") {
+				if password, err = sourcePassword(passwordEnv, noPassword); err != nil {
+					return err
+				}
+			}
+			gen, note := 0, ""
 			if c := serverClient(cmd); c != nil {
-				s, err := c.RefreshSource(cmd.Context(), args[0], password)
+				s, err := c.RefreshSource(cmd.Context(), args[0], api.RefreshSourceRequest{Password: password, RestoreEnv: env})
 				if err != nil {
 					return err
 				}
-				gen = s.Generation
+				gen, note = s.Generation, restoredNote(s.Via, s.RestoredTo)
 			} else {
 				e, reg, err := open()
 				if err != nil {
 					return err
 				}
 				defer reg.Close()
-				if err := e.RefreshSource(cmd.Context(), args[0], password); err != nil {
+				if err := e.RefreshSource(cmd.Context(), args[0], password, engine.WithRestoreEnv(env)); err != nil {
 					return err
 				}
 				s, err := reg.GetSourceByName(args[0])
 				if err != nil {
 					return err
 				}
-				gen = s.Generation
+				gen, note = s.Generation, restoredNote(s.SeedVia, s.RestoredTo)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "source %q refreshed (generation %d)\n", args[0], gen)
+			fmt.Fprintf(cmd.OutOrStdout(), "source %q refreshed (generation %d)%s\n", args[0], gen, note)
 			return nil
 		},
 	}
 	passwordFlags(cmd, &passwordEnv, &noPassword)
+	cmd.Flags().StringVar(&restoreEnvFile, "restore-env-file", "", "file of NAME=value lines for a source added with --via restore (no password is read then)")
+	cmd.MarkFlagsMutuallyExclusive("restore-env-file", "password-env")
+	cmd.MarkFlagsMutuallyExclusive("restore-env-file", "no-password")
 	return cmd
 }

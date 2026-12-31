@@ -286,7 +286,8 @@ networkPolicy:
   dnsFrom: []
   # The Postgres source(s) seeding reads from — a list of NetworkPolicyPeer
   # (podSelector/namespaceSelector and/or ipBlock). Only the seed HELPER pods
-  # (pgoverlay.role=helper: pg_basebackup / pg_dump) connect to a source;
+  # (pgoverlay.role=helper: pg_basebackup / pg_dump, or a restore from a
+  # backup repository, which belongs here too) connect to a source;
   # branch pods never do, in any storage mode, and get no source egress.
   # When set, helper pods may reach only these (plus DNS). Empty = helper
   # egress is left unrestricted, since seeding has to reach the source.
@@ -294,8 +295,8 @@ networkPolicy:
   #   sourceEgress:
   #     - ipBlock: { cidr: 10.0.5.10/32 }
   sourceEgress: []
-  # Ports allowed for sourceEgress (default Postgres 5432). Only used when
-  # sourceEgress is set.
+  # Ports allowed for sourceEgress (default Postgres 5432; a backup repository
+  # on S3 needs 443). Only used when sourceEgress is set.
   sourcePorts:
     - protocol: TCP
       port: 5432

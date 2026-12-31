@@ -199,6 +199,17 @@ func runAsIDs(user string) (uid, gid int64) {
 	return uid, gid
 }
 
+// literalCommand escapes a command for a pod spec. The kubelet expands
+// $(NAME) and turns $$ into $ in it, which would change a shell script without
+// a word; Docker passes the command on as it is.
+func literalCommand(args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = strings.ReplaceAll(a, "$", "$$")
+	}
+	return out
+}
+
 // buildHelperPod renders a one-shot helper pod (pinned to the storage node in
 // hostPath mode; freely scheduled in csi mode). Its environment is read from
 // the Secret of the same name (buildHelperSecret). HelperSpec.Network is
@@ -217,7 +228,7 @@ func buildHelperPod(meta metav1.ObjectMeta, st kubeStorage, spec HelperSpec) *co
 			Containers: []corev1.Container{{
 				Name:            helperContainerName,
 				Image:           spec.Image,
-				Command:         spec.Cmd,
+				Command:         literalCommand(spec.Cmd),
 				Env:             helperEnv(meta.Name, spec.Env),
 				VolumeMounts:    mounts,
 				SecurityContext: helperSecurityContext(spec),

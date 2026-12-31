@@ -13,7 +13,8 @@ import (
 )
 
 // Wire types. The password in CreateSourceRequest/RefreshSourceRequest is
-// used for the seed connection only — never stored, never returned.
+// used for the seed connection only: never stored, never returned. The same
+// holds for restore_env.
 
 type Source struct {
 	Name      string `json:"name"`
@@ -23,8 +24,9 @@ type Source struct {
 	User      string `json:"user"`
 	Database  string `json:"database"`
 	Network   string `json:"network,omitempty"`
-	// Via is the seeding method: "basebackup" (pg_basebackup) or "dump"
-	// (pg_dump — managed Postgres without REPLICATION privilege).
+	// Via is the seeding method: "basebackup" (pg_basebackup), "dump"
+	// (pg_dump, for managed Postgres without REPLICATION privilege) or "restore"
+	// (a physical backup).
 	Via         string   `json:"via"`
 	DumpSchemas []string `json:"dump_schemas,omitempty"`
 	State       string   `json:"state"`
@@ -34,6 +36,12 @@ type Source struct {
 	// Image is the source's image override for its branches and seed
 	// helpers; omitted when the default postgres:<pg_version> is used.
 	Image string `json:"image,omitempty"`
+
+	// RestoreCommand is what a via=restore source is seeded with.
+	RestoreCommand string `json:"restore_command,omitempty"`
+	// RestoredTo is the commit time (RFC 3339) of the last transaction a
+	// via=restore source replayed; omitted when there was none.
+	RestoredTo string `json:"restored_to,omitempty"`
 }
 
 type Branch struct {
@@ -77,7 +85,8 @@ type CreateSourceRequest struct {
 	Network   string `json:"network"`
 	PGVersion string `json:"pg_version"`
 	Password  string `json:"password"`
-	// Via selects the seeding method: "basebackup" (default) or "dump".
+	// Via selects the seeding method: "basebackup" (default), "dump" or
+	// "restore" (a physical backup; no host, port or password).
 	Via string `json:"via,omitempty"`
 	// DumpSchemas scopes a via=dump seed to the given schemas (empty = the
 	// whole database). Only valid with via=dump.
@@ -86,6 +95,11 @@ type CreateSourceRequest struct {
 	// branch (default postgres:<pg_version>), e.g. postgis/postgis:17-3.5.
 	// It must match the source's extensions, locales and libc.
 	Image string `json:"image,omitempty"`
+	// RestoreCommand restores a backup into $PGDATA (via=restore only).
+	RestoreCommand string `json:"restore_command,omitempty"`
+	// RestoreEnv is the environment of the restore command: the backup
+	// repository's settings and credentials. Never stored, never returned.
+	RestoreEnv map[string]string `json:"restore_env,omitempty"`
 }
 
 // CreateBranchRequest creates a branch off a source (Source) or off another
@@ -99,6 +113,8 @@ type CreateBranchRequest struct {
 
 type RefreshSourceRequest struct {
 	Password string `json:"password"`
+	// RestoreEnv is as in CreateSourceRequest, for a via=restore source.
+	RestoreEnv map[string]string `json:"restore_env,omitempty"`
 }
 
 // CreateTokenRequest mints an API token with the given name and role

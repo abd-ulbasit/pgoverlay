@@ -287,7 +287,8 @@ The state directory (`PGOVERLAY_HOME`, default `~/.pgoverlay`; in the Helm
 chart `<dataRoot>/state` or the persistence PVC) holds:
 
 - `pgoverlay.db`, the SQLite registry: sources' connection details (host,
-  port, user, database; never the password), masking SQL, token digests,
+  port, user, database; never the password), restore commands (never their
+  environment), masking SQL, token digests,
   branch rows and the audit journal, and rotated branch passwords.
 - `secret.key`, the 32-byte key that encrypts rotated branch passwords with
   AES-256-GCM, generated on first start unless you supply one
@@ -312,6 +313,30 @@ the password only for the duration of the seed (and a refresh asks for it
 again). Seed connections use `PGOVERLAY_SEED_SSLMODE` (default `prefer`);
 across any network you do not control, set `verify-full` or at least
 `require`.
+
+`--via restore` needs no access to the source, only to its backup repository.
+The repository's credentials come from `--restore-env-file` (`restore_env` in
+the API), travel like the source password, and exist only in the environment
+of the one helper that restores: not in the registry, the seed, a branch or a
+log. In the helper's output every value of the file with at least 6 characters
+is replaced by its variable's name before it reaches an error message, and the
+seed fails if the restore left the value of a secret-looking variable
+(`…SECRET…`, `…KEY`, `…TOKEN…`, `…PASSWORD`, `…CONNECTION_STRING`) in a file of
+up to 1 MiB on the seed volume, relation and WAL files aside. A tool that prints
+a secret in another form, base64 for example, defeats the first of these. The
+restore command itself is stored and any viewer can read it. The usual ways to
+spell out a secret in it are refused, but no check finds them all.
+
+A restored data directory is configured to archive WAL into production's
+repository, and a standby's `archive_cleanup_command` deletes from it during a
+replay even with `archive_mode` off. `archive_mode` is off while the backup is
+replayed, in the seed's files and on every branch's command line, the cleanup
+commands are blank during the replay, and the archive settings are removed; see
+[The archive is only read](restore.md#the-archive-is-only-read). Use read-only
+repository credentials all the same, and none in the image: a branch runs the
+same image, and a branch superuser can read everything in it. Where a node's or
+a service account's own identity can write to the bucket, branch code can use
+that identity too, with or without this feature.
 
 ### GitHub webhook service (`pgoverlay-github`)
 
