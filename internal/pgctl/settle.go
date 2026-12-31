@@ -178,10 +178,14 @@ trim_wal() {
 //     before it can write anything, so its crash safety is unchanged.
 //   - an archive recovery (recovery.signal and a restore_command) ends in a
 //     promotion when it reaches its target, instead of pausing there, and
-//     never streams from the source. hot_standby is off because nothing
-//     queries the seed meanwhile, and with it Postgres does not insist on the
-//     source's max_connections. The log level and the progress interval are
-//     fixed because the wait below reads the log's growth as progress.
+//     never streams from the source, and never runs the source's
+//     archive_cleanup_command, which deletes WAL from an archive, or its
+//     recovery_end_command, nor waits as long as a delayed standby does
+//     (recovery_min_apply_delay). hot_standby is off because nothing queries the
+//     seed meanwhile, and with it Postgres does not insist on the source's
+//     max_connections. The log level and the progress interval are fixed
+//     because the wait below reads the log's growth as progress, and its
+//     language because the script looks for words in it.
 //   - wal_recycle off and wal_keep_size 0, so the settled seed keeps no
 //     recycled WAL segments: branches do not inherit (and on the overlay
 //     backend copy up) gigabytes of preallocated WAL.
@@ -222,11 +226,23 @@ trim_wal() {
 // ANALYZE evaluating an expression index); the server log tail printed on a
 // failed start or stop is filtered the same way, without the DETAIL, CONTEXT
 // and STATEMENT lines that quote rows.
-const settleScript = "set -eu\n" + walTrimFunction + `logtail() {
+const settleScript = settlePrelude + `before_start() { :; }
+after_recovery() { :; }
+after_stop() { :; }
+` + settleSteps
+
+// settlePrelude and settleSteps are settleScript without its three hooks,
+// which do nothing for a copied server; restoreScript defines them.
+// before_start may add to the server options in $o, after_recovery runs
+// against the server once it is in production, and after_stop on the cleanly
+// shut down data directory before it is synced to disk.
+const settlePrelude = "set -eu\n" + walTrimFunction + `logtail() {
   grep -v -e 'DETAIL:' -e 'CONTEXT:' -e 'STATEMENT:' "$log" | tail -n 15 \
     | sed -e 's/\(ERROR: .*: \)".*/\1"[redacted]"/' >&2 || true
 }
-d=$1
+`
+
+const settleSteps = `d=$1
 mode=${PGB_SETTLE:-freeze}
 major=$(cat "$d/PG_VERSION")
 freeze_statistics='VACUUM (FREEZE) pg_catalog.pg_statistic, pg_catalog.pg_statistic_ext_data'
@@ -246,10 +262,12 @@ o="$o -c shared_preload_libraries= -c session_preload_libraries= -c local_preloa
 o="$o -c shared_buffers=128MB -c huge_pages=off -c min_dynamic_shared_memory=0 -c autovacuum=off"
 o="$o -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c recovery_init_sync_method=syncfs"
 o="$o -c recovery_target_action=promote -c hot_standby=off -c primary_conninfo= -c primary_slot_name="
-o="$o -c log_min_messages=warning"
+o="$o -c archive_cleanup_command= -c recovery_end_command= -c recovery_min_apply_delay=0"
+o="$o -c log_min_messages=warning -c lc_messages=C"
 if [ "$major" -ge 15 ]; then o="$o -c log_startup_progress_interval=10s"; fi
 if [ "$major" -ge 17 ]; then o="$o -c event_triggers=off"; fi
 if [ "$major" -ge 18 ]; then o="$o -c io_method=worker"; fi
+before_start
 if ! pg_ctl -D "$d" -l "$log" -o "$o" -w start >/dev/null 2>&1; then
   echo "postgres did not start on the seeded data directory; its log ends:" >&2
   logtail
@@ -276,6 +294,7 @@ while [ "$(cluster_state)" != "in production" ]; do
   sleep 1
   idle=$(( idle + 1 ))
 done
+unset PGHOSTADDR PGUSER PGPASSWORD PGPASSFILE PGDATABASE PGSERVICE PGSERVICEFILE PGSSLMODE PGREQUIREAUTH PGCHANNELBINDING PGTARGETSESSIONATTRS
 export PGHOST="$t" PGPORT=5432 PGAPPNAME=pgoverlay-settle
 PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c default_transaction_read_only=off -c max_parallel_maintenance_workers=0'
 if [ "$major" -ge 17 ]; then PGOPTIONS="$PGOPTIONS -c transaction_timeout=0"; fi
@@ -298,6 +317,7 @@ for db in template1 postgres; do
     if [ -n "$su" ]; then sudb=$db; break 2; fi
   done
 done
+after_recovery
 vacuum=skipped
 if [ "$mode" = freeze ]; then
   if [ -z "$su" ]; then
@@ -337,6 +357,7 @@ fi
 rm -f "$d/postmaster.opts"
 wal=kept walremoved=0
 trim_wal "$d" || :
+after_stop
 sync -f "$d" 2>/dev/null || sync
 if [ "$vacuum" = failed ]; then
   grep '^vacuumdb:' "$t/vacuum.err" | tail -n 3 | sed -e 's/\(ERROR: .*: \)".*/\1"[redacted]"/' -e 's/^/pgoverlay-settle-vacuum-error=/'

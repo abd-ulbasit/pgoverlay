@@ -140,6 +140,25 @@ func runSettleScript(t *testing.T, mode SettleMode, major string, conf bool, ext
 
 // addTruncateStub gives the scripts a truncate(1) where the host has none
 // (macOS): the images the scripts run in all carry one.
+// addTimeoutStub provides timeout(1) where the system has none (macOS).
+func addTimeoutStub(t *testing.T, stubs string) {
+	t.Helper()
+	if _, err := exec.LookPath("timeout"); err == nil {
+		return
+	}
+	const body = `#!/bin/sh
+exec perl -e '
+my $limit = shift; my $pid = fork;
+if (!$pid) { setpgrp; exec @ARGV; exit 127 }
+$SIG{ALRM} = sub { kill -15, $pid; waitpid $pid, 0; exit 124 };
+alarm $limit; waitpid $pid, 0;
+exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
+`
+	if err := os.WriteFile(filepath.Join(stubs, "timeout"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func addTruncateStub(t *testing.T, stubs string) {
 	t.Helper()
 	if _, err := exec.LookPath("truncate"); err == nil {
@@ -443,7 +462,7 @@ func TestSettleScriptWaitsForArchiveRecovery(t *testing.T) {
 	// recovery must end in a promotion and never reach for the source
 	start, _, _ := strings.Cut(r.file(t, "pg_ctl"), "\n")
 	for _, want := range []string{
-		"-c recovery_target_action=promote", "-c hot_standby=off",
+		"-c recovery_target_action=promote", "-c hot_standby=off", "-c recovery_min_apply_delay=0",
 		"-c primary_conninfo= ", "-c primary_slot_name= ",
 		"-c log_min_messages=warning", "-c log_startup_progress_interval=10s",
 	} {

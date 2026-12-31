@@ -214,7 +214,7 @@ for f in standby.signal recovery.signal; do
     echo "pgoverlay-removed=$f"
   fi
 done
-re='^[[:space:]]*(primary_conninfo|primary_slot_name|restore_command|archive_cleanup_command|recovery_end_command|recovery_min_apply_delay|promote_trigger_file|recovery_target[a-z_]*)([[:space:]]|=|$)'
+re='^[[:space:]]*(` + recoverySettings + `)([[:space:]]|=|$)'
 for c in postgresql.auto.conf postgresql.conf; do
   f="$d/$c"
   [ -f "$f" ] || continue
@@ -261,6 +261,19 @@ func parseSeededCluster(out string) seededCluster {
 	return c
 }
 
+// prepareSeedVolume gives the seed volume's root to the image's postgres
+// user, so the seed helper can create the data directory in it.
+func prepareSeedVolume(ctx context.Context, d runtime.Driver, s SeedSpec) error {
+	if _, err := d.RunHelper(ctx, runtime.HelperSpec{
+		Image:  runtime.UtilityImage,
+		Cmd:    []string{"sh", "-c", "mkdir -p /seed && chown " + s.owner() + " /seed"},
+		Mounts: []runtime.Mount{{Kind: s.MountKind, Volume: s.Volume, Target: "/seed"}},
+	}); err != nil {
+		return fmt.Errorf("prepare seed volume: %w", err)
+	}
+	return nil
+}
+
 // Seed runs pg_basebackup into the source volume. The helper runs as the
 // image's postgres user (SeedSpec.Owner, 999:999 when unset) so file
 // ownership matches branch containers. Data lands in <volume>/data because
@@ -276,14 +289,10 @@ func Seed(ctx context.Context, d runtime.Driver, s SeedSpec) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	seedMount := runtime.Mount{Kind: s.MountKind, Volume: s.Volume, Target: "/seed"}
-	if _, err := d.RunHelper(ctx, runtime.HelperSpec{
-		Image:  runtime.UtilityImage,
-		Cmd:    []string{"sh", "-c", "mkdir -p /seed && chown " + s.owner() + " /seed"},
-		Mounts: []runtime.Mount{seedMount},
-	}); err != nil {
-		return fmt.Errorf("prepare seed volume: %w", err)
+	if err := prepareSeedVolume(ctx, d, s); err != nil {
+		return err
 	}
+	seedMount := runtime.Mount{Kind: s.MountKind, Volume: s.Volume, Target: "/seed"}
 	slog.Info("seed: running pg_basebackup against the source", "addr", s.addr(), "user", s.User, "sslmode", s.sslMode())
 	_, err := d.RunHelper(ctx, runtime.HelperSpec{
 		Image: s.Image,
