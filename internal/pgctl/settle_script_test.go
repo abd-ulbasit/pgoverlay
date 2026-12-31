@@ -21,20 +21,27 @@ while [ $# -gt 0 ]; do
   -l) log=$2; shift ;;
   -D) d=$2; shift ;;
   -o|-m|-t) shift ;;
-  start|stop) action=$1 ;;
+  start|stop|status) action=$1 ;;
   esac
   shift
 done
-echo "$action" >> "$REC/order"
+[ "$action" = status ] || echo "$action" >> "$REC/order"
 case "$action" in
+status) [ -e "$REC/up" ] || exit 3 ;;
 start)
   echo "LOG:  database system was interrupted" >> "$log"
   if [ -n "${STUB_START_FAIL:-}" ]; then printf '%s\n' "$STUB_START_FAIL" >> "$log"; exit 1; fi
   echo "$log" > "$REC/logpath"
+  : > "$REC/up"
   echo "postgres -D $d" > "$d/postmaster.opts" ;;
 stop)
-  if [ -n "${STUB_STOP_FAIL:-}" ]; then printf '%s\n' "$STUB_STOP_FAIL" >> "$(cat "$REC/logpath")"; exit 1; fi ;;
+  if [ -n "${STUB_STOP_FAIL:-}" ]; then printf '%s\n' "$STUB_STOP_FAIL" >> "$(cat "$REC/logpath")"; exit 1; fi
+  rm -f "$REC/up" ;;
 esac`,
+	// a second passes at once, and is counted
+	"sleep": `echo "$1" >> "$REC/sleep"`,
+	"pg_isready": `echo x >> "$REC/isready"
+[ "$(grep -c x "$REC/isready")" -gt "${STUB_STARTING_UP:-0}" ]`,
 	"psql": `u= db=${PGDATABASE:-} sql=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -72,8 +79,26 @@ while [ "$i" -lt "${STUB_LOCKED:-0}" ]; do
 done
 if [ -n "${STUB_VACUUM_FAIL:-}" ]; then printf '%s\n' "$STUB_VACUUM_FAIL" >&2; exit 1; fi
 echo 'vacuumdb: vacuuming database "postgres"'`,
+	// While the server is up it is in archive recovery for STUB_RECOVERY
+	// polls (a word that is not a number: until something stops it), and logs
+	// a line on each when STUB_RECOVERY_LOG is set; then it is in production.
+	// STUB_RECOVERY_DIES stops it by itself after the last poll instead.
 	"pg_controldata": `echo "pg_control version number:            1700"
-echo "Database cluster state:               ${STUB_STATE-shut down}"
+state=${STUB_STATE-shut down}
+if [ -e "$REC/up" ]; then
+  state="in production"
+  echo poll >> "$REC/polls"
+  polls=$(wc -l < "$REC/polls")
+  if [ "${STUB_RECOVERY:-0}" = endless ] || [ "$polls" -le "${STUB_RECOVERY:-0}" ]; then
+    state="in archive recovery"
+    [ -z "${STUB_RECOVERY_LOG:-}" ] || echo "LOG:  $STUB_RECOVERY_LOG" >> "$(cat "$REC/logpath")"
+  elif [ -n "${STUB_RECOVERY_DIES:-}" ]; then
+    state="in archive recovery"
+    printf '%s\n' "$STUB_RECOVERY_DIES" >> "$(cat "$REC/logpath")"
+    rm -f "$REC/up"
+  fi
+fi
+echo "Database cluster state:               $state"
 if [ -n "${STUB_WAL_FILE:-}" ]; then
   echo "Latest checkpoint location:           $STUB_WAL_LOC"
   echo "Latest checkpoint's REDO location:    $STUB_WAL_LOC"
@@ -399,6 +424,74 @@ func TestSettleScriptStartFailure(t *testing.T) {
 	}
 }
 
+// pg_ctl -w returns while an archive recovery still runs. The script waits
+// for its end before it touches the server: a stop during recovery leaves the
+// seed "shut down in recovery". A long recovery that keeps logging is not cut
+// short, however many stall limits it takes.
+func TestSettleScriptWaitsForArchiveRecovery(t *testing.T) {
+	r := runSettleScript(t, SettleRecover, "17", true, "PGB_SETTLE_STALL=3",
+		"STUB_RECOVERY=10", `STUB_RECOVERY_LOG=restored log file from archive`)
+	if r.failed {
+		t.Fatalf("script failed:\n%s", r.out)
+	}
+	if got := strings.Join(strings.Fields(r.file(t, "order")), " "); got != "start checkpoint switch stop sync" {
+		t.Fatalf("steps = %v", got)
+	}
+	if n := strings.Count(r.file(t, "sleep"), "1\n"); n != 10 {
+		t.Errorf("waited %d times, want once per poll in recovery (10)", n)
+	}
+	// recovery must end in a promotion and never reach for the source
+	start, _, _ := strings.Cut(r.file(t, "pg_ctl"), "\n")
+	for _, want := range []string{
+		"-c recovery_target_action=promote", "-c hot_standby=off",
+		"-c primary_conninfo= ", "-c primary_slot_name= ",
+		"-c log_min_messages=warning", "-c log_startup_progress_interval=10s",
+	} {
+		if !strings.Contains(start+" ", want) {
+			t.Errorf("pg_ctl start lacks %q:\n%s", want, start)
+		}
+	}
+}
+
+// A recovery that stops making progress (a restore_command that hangs, a
+// standby waiting for WAL) fails the settle after the stall limit, with the
+// log's tail, and does not leave the server running.
+func TestSettleScriptRecoveryStalls(t *testing.T) {
+	r := runSettleScript(t, SettleFreeze, "17", true, "PGB_SETTLE_STALL=3", "STUB_RECOVERY=endless")
+	if !r.failed {
+		t.Fatalf("script succeeded although recovery never ended:\n%s", r.out)
+	}
+	for _, want := range []string{"recovery made no progress for 3 seconds", "database system was interrupted"} {
+		if !strings.Contains(r.out, want) {
+			t.Errorf("output lacks %q:\n%s", want, r.out)
+		}
+	}
+	if got := strings.Join(strings.Fields(r.file(t, "order")), " "); got != "start stop" {
+		t.Errorf("steps = %v, want the server stopped and nothing else", got)
+	}
+	if !strings.Contains(r.file(t, "pg_ctl"), "-m immediate") {
+		t.Errorf("pg_ctl = %q, want an immediate stop", r.file(t, "pg_ctl"))
+	}
+}
+
+// Postgres gives up on a recovery by exiting (the recovery target was never
+// reached, a WAL segment is missing): that is the message, not a vague one.
+func TestSettleScriptServerExitsDuringRecovery(t *testing.T) {
+	r := runSettleScript(t, SettleFreeze, "17", true, "PGB_SETTLE_STALL=3", "STUB_RECOVERY=2",
+		"STUB_RECOVERY_DIES=FATAL:  recovery ended before configured recovery target was reached")
+	if !r.failed {
+		t.Fatalf("script succeeded although the server exited:\n%s", r.out)
+	}
+	for _, want := range []string{"postgres stopped before recovery ended", "recovery ended before configured recovery target was reached"} {
+		if !strings.Contains(r.out, want) {
+			t.Errorf("output lacks %q:\n%s", want, r.out)
+		}
+	}
+	if got := strings.Join(strings.Fields(r.file(t, "order")), " "); got != "start" {
+		t.Errorf("steps = %v, want nothing after the start", got)
+	}
+}
+
 // A failed VACUUM is reported, not fatal: the seed is still stopped cleanly
 // and synced. The report keeps the error's first part and drops the value
 // the server quoted after it, which can be row data.
@@ -622,5 +715,17 @@ func TestSettleScriptKeepsWALWhenUnsure(t *testing.T) {
 	r = runSettleScript(t, SettleFreeze, "17", true, "STUB_WAL_FILE=000000010000000000000009", "STUB_WAL_LOC=0/9000028")
 	if rep := parseSettleReport(r.out); r.failed || rep.wal != "kept" {
 		t.Fatalf("missing segment: failed=%v wal=%q\n%s", r.failed, rep.wal, r.out)
+	}
+}
+
+// The control file says "in production" a moment before the server accepts
+// connections, which must not look like a role that cannot connect.
+func TestSettleScriptWaitsForConnections(t *testing.T) {
+	r := runSettleScript(t, SettleFreeze, "17", true, "STUB_STARTING_UP=2", "STUB_LOGIN_OK=postgres app")
+	if r.failed {
+		t.Fatalf("script failed:\n%s", r.out)
+	}
+	if got := strings.Count(r.file(t, "isready"), "x"); got != 3 {
+		t.Errorf("asked %d times whether the server is ready, want 3 (it was at the third)", got)
 	}
 }

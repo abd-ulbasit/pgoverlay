@@ -209,3 +209,77 @@ func TestSettleBrokenConfigFailsSeedIT(t *testing.T) {
 		t.Fatalf("error does not name the missing include:\n%v", err)
 	}
 }
+
+// A seed that still has an archive to replay (a restored backup:
+// recovery.signal, a restore_command, a recovery target) is settled at the end
+// of that replay, not in the middle of it. The archive is filled by
+// pg_receivewal and holds rows written after the base backup.
+func TestSettleArchiveRecoveryIT(t *testing.T) {
+	if os.Getenv("PGOVERLAY_IT") != "1" {
+		t.Skip("set PGOVERLAY_IT=1")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	spec, conn := settleITSource(t, ctx)
+	d, err := runtime.NewDockerDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, "SELECT pg_create_physical_replication_slot('settle_it', true)"); err != nil {
+		t.Fatal(err)
+	}
+	spec.Volume = itVolume(t, ctx, d, "pgoverlay-it-settle-archive")
+	if err := Seed(ctx, d, spec); err != nil {
+		t.Fatal(err)
+	}
+	// after the backup: several segments of new rows, then a named point,
+	// then rows the recovery must not reach
+	for _, q := range []string{
+		"CREATE TABLE later AS SELECT g AS id, repeat('y', 500) AS pad FROM generate_series(1, 100000) g",
+		"SELECT pg_create_restore_point('settle_it_point')",
+		"INSERT INTO later SELECT g, 'too late' FROM generate_series(1, 1000) g",
+		"SELECT pg_switch_wal()",
+	} {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// in the segment after the switch, so pg_receivewal completes that one
+	var end string
+	if err := conn.QueryRow(ctx, "SELECT pg_create_restore_point('settle_it_end')::text").Scan(&end); err != nil {
+		t.Fatal(err)
+	}
+	mounts := []runtime.Mount{{Volume: spec.Volume, Target: "/seed"}}
+	if _, err := d.RunHelper(ctx, runtime.HelperSpec{
+		Image: spec.Image, User: "postgres", Network: spec.Network, Mounts: mounts,
+		Env: []string{"PGPASSWORD=" + spec.Password, "END=" + end},
+		Cmd: []string{"sh", "-c", `set -e
+mkdir /seed/archive
+pg_receivewal -h ` + spec.Host + ` -U postgres -D /seed/archive -S settle_it --endpos="$END" --no-loop
+touch /seed/data/recovery.signal
+printf '%s\n' "restore_command = 'cp /seed/archive/%f %p'" "recovery_target_name = 'settle_it_point'" >> /seed/data/postgresql.auto.conf`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Settle(ctx, d, spec); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.RunHelper(ctx, runtime.HelperSpec{
+		Image: spec.Image, User: "postgres", Mounts: mounts,
+		Cmd: []string{"sh", "-c", `set -e
+LC_ALL=C pg_controldata /seed/data | sed -n 's/^Database cluster state: */state=/p'
+pg_ctl -D /seed/data -l /tmp/log -o "-c listen_addresses= -c unix_socket_directories=/tmp" -w start >/dev/null
+echo "rows=$(psql -X -h /tmp -U postgres -Atc 'SELECT count(*) FROM later')"
+if grep -q "redo starts" /tmp/log; then echo redo=yes; else echo redo=no; fi
+pg_ctl -D /seed/data -w stop >/dev/null`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"state=shut down\n", "rows=100000\n", "redo=no"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("settled seed lacks %q:\n%s", want, out)
+		}
+	}
+}

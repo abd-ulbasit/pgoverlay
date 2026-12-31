@@ -64,6 +64,14 @@ func ParseSettleMode(s string) (SettleMode, error) {
 // what really bounds them.
 const settleWaitSeconds = 86400
 
+// settleStallSeconds is how long an archive recovery may go without a new
+// line in the server log before the settle gives up on it. Postgres logs
+// every segment it restores and, from 15 on, its redo position every ten
+// seconds, so silence this long is a restore_command that hangs or a standby
+// that waits for WAL, not a slow replay. There is no limit on a recovery that
+// keeps moving: a long archive takes hours.
+const settleStallSeconds = 600
+
 // walTrimFunction defines the shell function trim_wal DATADIR, which the
 // settle and dump scripts run on a cleanly shut down seed. It sets $wal to
 // "trimmed" when it made the all-zero tail of the WAL segment that holds the
@@ -168,6 +176,12 @@ trim_wal() {
 //     shutdown checkpoint then records full_page_writes=off, but that only
 //     seeds shared memory: a branch applies its own setting at startup,
 //     before it can write anything, so its crash safety is unchanged.
+//   - an archive recovery (recovery.signal and a restore_command) ends in a
+//     promotion when it reaches its target, instead of pausing there, and
+//     never streams from the source. hot_standby is off because nothing
+//     queries the seed meanwhile, and with it Postgres does not insist on the
+//     source's max_connections. The log level and the progress interval are
+//     fixed because the wait below reads the log's growth as progress.
 //   - wal_recycle off and wal_keep_size 0, so the settled seed keeps no
 //     recycled WAL segments: branches do not inherit (and on the overlay
 //     backend copy up) gigabytes of preallocated WAL.
@@ -175,7 +189,12 @@ trim_wal() {
 //     replaced by an empty one, as the branch entrypoint does.
 //
 // The start completes the base backup's recovery (backup_label becomes
-// backup_label.old). In freeze mode vacuumdb then runs VACUUM (FREEZE,
+// backup_label.old). pg_ctl waits for a crash recovery, but calls a server in
+// archive recovery started, so the script waits for the control file to say
+// "in production"; $PGB_SETTLE_STALL seconds without a new log line, or a
+// server that exits (the recovery target was not reached), fail the settle.
+// The control file says so a moment before the server accepts connections.
+// In freeze mode vacuumdb then runs VACUUM (FREEZE,
 // ANALYZE) on every database as the first superuser that can log in, with
 // the session timeouts and a read-only default that per-role or
 // per-database settings could impose turned off, and without parallel
@@ -226,6 +245,9 @@ o="$o -c archive_mode=off -c synchronous_standby_names= -c wal_keep_size=0 -c wa
 o="$o -c shared_preload_libraries= -c session_preload_libraries= -c local_preload_libraries="
 o="$o -c shared_buffers=128MB -c huge_pages=off -c min_dynamic_shared_memory=0 -c autovacuum=off"
 o="$o -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c recovery_init_sync_method=syncfs"
+o="$o -c recovery_target_action=promote -c hot_standby=off -c primary_conninfo= -c primary_slot_name="
+o="$o -c log_min_messages=warning"
+if [ "$major" -ge 15 ]; then o="$o -c log_startup_progress_interval=10s"; fi
 if [ "$major" -ge 17 ]; then o="$o -c event_triggers=off"; fi
 if [ "$major" -ge 18 ]; then o="$o -c io_method=worker"; fi
 if ! pg_ctl -D "$d" -l "$log" -o "$o" -w start >/dev/null 2>&1; then
@@ -233,10 +255,41 @@ if ! pg_ctl -D "$d" -l "$log" -o "$o" -w start >/dev/null 2>&1; then
   logtail
   exit 1
 fi
+cluster_state() {
+  LC_ALL=C pg_controldata "$d" | sed -n 's/^Database cluster state: *//p'
+}
+stall=${PGB_SETTLE_STALL:-600} idle=0 logged=
+while [ "$(cluster_state)" != "in production" ]; do
+  if ! pg_ctl -D "$d" status >/dev/null 2>&1; then
+    echo "postgres stopped before recovery ended; its log ends:" >&2
+    logtail
+    exit 1
+  fi
+  size=$(wc -c < "$log")
+  if [ "$size" != "$logged" ]; then logged=$size idle=0; fi
+  if [ "$idle" -ge "$stall" ]; then
+    echo "recovery made no progress for $stall seconds; the server log ends:" >&2
+    logtail
+    pg_ctl -D "$d" -m immediate -w stop >/dev/null 2>&1 || true
+    exit 1
+  fi
+  sleep 1
+  idle=$(( idle + 1 ))
+done
 export PGHOST="$t" PGPORT=5432 PGAPPNAME=pgoverlay-settle
 PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c default_transaction_read_only=off -c max_parallel_maintenance_workers=0'
 if [ "$major" -ge 17 ]; then PGOPTIONS="$PGOPTIONS -c transaction_timeout=0"; fi
 export PGOPTIONS
+tries=0
+until pg_isready -q; do
+  tries=$(( tries + 1 ))
+  if [ "$tries" -ge 60 ]; then
+    echo "recovery ended, but postgres accepts no connections; its log ends:" >&2
+    logtail
+    exit 1
+  fi
+  sleep 1
+done
 su=
 sudb=
 for db in template1 postgres; do
@@ -276,7 +329,7 @@ if ! pg_ctl -D "$d" -m fast -w stop >/dev/null 2>&1; then
   logtail
   exit 1
 fi
-state=$(LC_ALL=C pg_controldata "$d" | sed -n 's/^Database cluster state: *//p')
+state=$(cluster_state)
 if [ "$state" != "shut down" ]; then
   echo "the seeded cluster is not cleanly shut down after settling (pg_controldata: ${state:-unreadable})" >&2
   exit 1
@@ -413,7 +466,8 @@ func Settle(ctx context.Context, d runtime.Driver, s SeedSpec) error {
 		User:  s.helperUser(),
 		Cmd:   []string{"sh", "-c", settleScript, "pgoverlay-settle", "/seed/data"},
 		Env: []string{"PGB_SETTLE=" + string(mode), "PGB_USER=" + s.User,
-			"PGCTLTIMEOUT=" + strconv.Itoa(settleWaitSeconds)},
+			"PGCTLTIMEOUT=" + strconv.Itoa(settleWaitSeconds),
+			"PGB_SETTLE_STALL=" + strconv.Itoa(settleStallSeconds)},
 		Mounts: []runtime.Mount{{Kind: s.MountKind, Volume: s.Volume, Target: "/seed"}},
 	})
 	if err != nil {

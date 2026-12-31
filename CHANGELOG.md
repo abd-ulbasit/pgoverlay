@@ -39,6 +39,10 @@ Fixed:
 - lazyrw's kernel self-test no longer fails falsely when the branch image's
   `/bin/sh` is bash 5.2 (RHEL 10, for example), which left every branch of
   such an image copying whole files on read.
+- The seed settle waits for an archive recovery to end instead of shutting the
+  seed down in the middle of it, promotes at the recovery target, and fails
+  with the server log's tail when the recovery exits or stops moving for ten
+  minutes.
 
 Documentation:
 
