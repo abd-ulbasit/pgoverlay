@@ -74,6 +74,8 @@ own, and on Kubernetes the [csi mode](kubernetes.md) clones volumes.
   server.
 - [Ways to use it](usage.md): local dev, a database per test, a branch per
   PR, preview environments, reviewing migrations.
+- [Seed from a backup](restore.md): pgBackRest or WAL-G, to any point in
+  time, without touching production.
 - [Reference](reference.md) and [REST API](api.md): every command, flag,
   variable and endpoint.
 - [Troubleshooting](troubleshooting.md): failed branches, recovery,

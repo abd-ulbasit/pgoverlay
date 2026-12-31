@@ -187,6 +187,9 @@ functions in a schema you did not dump (Supabase's `auth.uid()`, for
 example) need that schema in `--dump-schema` too. Schema patterns may not
 contain commas.
 
+**`--via restore`.** The messages of a failed restore and what they mean are
+in [Seed from a backup](restore.md#when-it-fails).
+
 **TLS to the source.** Seed connections use `PGOVERLAY_SEED_SSLMODE` from
 branchd's environment (or `pgb`'s in local mode), default `prefer`. Use
 `require` or `verify-full` for a managed provider reached over the internet.

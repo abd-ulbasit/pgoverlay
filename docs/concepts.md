@@ -284,7 +284,7 @@ created — it's the one expensive, one-time operation, paid once per source (no
 pgoverlay never touches data files from the host; all seeding runs inside helper containers
 through the runtime driver (`internal/pgctl` package doc).
 
-Two seeding modes (`internal/engine/engine.go`, `seedSource`, selected by `Source.SeedVia`):
+Three seeding modes (`internal/engine/engine.go`, `seedSource`, selected by `Source.SeedVia`):
 
 ### `pg_basebackup` — physical, byte-level (default)
 
@@ -332,13 +332,37 @@ Because a fresh `initdb` has neither `listen_addresses='*'` nor a permissive `pg
 the script appends both. Row-level security policies that call functions in a schema you did
 not dump (Supabase's `auth.uid()`) need that schema in `--dump-schema` too.
 
-| | `pg_basebackup` (physical) | `--via dump` (logical) |
-| --- | --- | --- |
-| What it copies | exact bytes + WAL | logical schema + data, replayed into a fresh cluster |
-| Privilege needed | `REPLICATION` on source | ordinary user; **no replication** |
-| Works against managed PG | usually no | yes (Supabase/Neon/RDS/Cloud SQL) |
-| Version constraint | `--pg-version` must equal the source major (checked) | image major must be ≥ remote server |
-| Speed/fidelity | faster, byte-faithful | slower, but provider-agnostic |
+### `--via restore` — physical, from a backup repository
+
+`internal/pgctl/seedrestore.go` (`SeedRestore`) never talks to the source. One helper container on
+the source's image does everything, because the replay needs what the restore needed: the network,
+the credentials and whatever files the command made.
+
+1. Run the user's `--restore-command` with `$PGDATA` set to an empty directory. It says which backup
+   and which recovery target; pgoverlay knows no backup tool.
+2. Check the result: right major version, no symbolic links out of the data directory.
+3. Start the settle server (below) on it. `recovery.signal` makes Postgres replay the archive, and
+   the settle waits until the control file says `in production`. The source's commands that write to
+   the archive or delete from it are off or blank.
+4. Settle, remove the recovery and archive settings from the files, set `archive_mode = off`, and
+   check that no secret is left behind.
+
+Postgres calls `restore_command` through a small wrapper (`fetchWALScript`), because it takes nearly
+every failure for the end of the archive. After a failed fetch the wrapper fetches the last good
+segment again (is the archive still answering?) and looks for later segments and timelines (is there
+a gap?), and makes an outage or a gap fatal. Without it, an outage in the middle of a replay gives a
+healthy server with old data: in one test, 1998 of 5994 rows and no error. See
+[Seed from a backup](restore.md).
+
+| | `pg_basebackup` (physical) | `--via dump` (logical) | `--via restore` (physical) |
+| --- | --- | --- | --- |
+| What it copies | exact bytes + WAL | logical schema + data, replayed into a fresh cluster | a backup + archived WAL |
+| Reads from | the source | the source | the backup repository |
+| Privilege needed | `REPLICATION` on source | ordinary user; **no replication** | read access to the repository |
+| Works against managed PG | usually no | yes (Supabase/Neon/RDS/Cloud SQL) | only if you can fetch its backup files |
+| Point in time | now | now | any the archive covers |
+| Version constraint | `--pg-version` must equal the source major (checked) | image major must be ≥ remote server | image major must equal the backup's (checked) |
+| Speed/fidelity | faster, byte-faithful | slower, but provider-agnostic | byte-faithful; as fast as the restore and the replay |
 
 ### Seed settle: doing the first reads' writes once
 
@@ -368,7 +392,7 @@ shutdown. The source is never touched. Modes (`--seed-settle`, `PGOVERLAY_SEED_S
 - `freeze` (default): recover, `VACUUM (FREEZE, ANALYZE)` every database, clean shutdown;
 - `recover`: recover and shut down cleanly, no VACUUM; branches skip WAL replay but reads may
   still set hint bits;
-- `off`: the seed as `pg_basebackup` wrote it.
+- `off`: the seed as `pg_basebackup` wrote it (refused for `--via restore`).
 
 **The last WAL segment.** A branch appends its WAL to the segment that holds the seed's
 shutdown checkpoint, so its first WAL write copies that segment up. After the clean stop the

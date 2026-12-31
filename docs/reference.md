@@ -35,7 +35,7 @@ branchd owns: the SQLite registry has one writer.
 | Command | What it does |
 |---|---|
 | `pgb source add NAME` | Register a source and seed it. Flags below. |
-| `pgb source refresh NAME` | Re-seed into a new generation. Existing branches keep their snapshot; new branches see the new one. `--password-env`, `--no-password`. |
+| `pgb source refresh NAME` | Re-seed into a new generation. Existing branches keep their snapshot; new branches see the new one. `--password-env`, `--no-password`; `--restore-env-file` for a source added with `--via restore`. |
 | `pgb source rm NAME` | Remove a source; refused while it has live branches. |
 | `pgb source ls` | List sources. |
 | `pgb source set-mask NAME FILE...` | Replace the source's masking SQL with the files, applied in argument order inside every new or reset branch. |
@@ -63,15 +63,17 @@ mode: the age past which a `creating` or `resetting` row counts as abandoned.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--host` | required | source host as reachable **from containers**; an empty or blank value is rejected |
+| `--host` | required, except with `--via restore` | source host as reachable **from containers**; an empty or blank value is rejected |
 | `--port` | `5432` | |
-| `--user` | `postgres` | seed user: `REPLICATION` privilege for `basebackup`, any user that can read the data for `dump` |
-| `--database` | `postgres` | database recorded for connection strings, and dumped with `--via dump` |
+| `--user` | `postgres` | seed user: `REPLICATION` privilege for `basebackup`, any user that can read the data for `dump`. For `restore` nothing connects as it: it is the role branches are served as, and must exist in the backup |
+| `--database` | `postgres` | database recorded for connection strings, and dumped with `--via dump`; must exist in the backup with `--via restore` |
 | `--pg-version` | `17` | the source's major, `14` to `18`. For `basebackup` it must equal the source's major (a mismatch fails the seed with the right version in the message); for `dump` it must be at least the source's major |
-| `--via` | `basebackup` | `basebackup` (physical) or `dump` (logical, for managed Postgres) |
+| `--via` | `basebackup` | `basebackup` (physical), `dump` (logical, for managed Postgres) or `restore` (a physical backup, see [Seed from a backup](restore.md)) |
+| `--restore-command` | | shell command that restores the backup into `$PGDATA`; required with `--via restore`. Stored and shown, so write secrets as `$VARIABLE` |
+| `--restore-env-file` | | file of `NAME=value` lines for that command: the repository's settings and credentials. Not stored |
 | `--dump-schema` | whole database | schema to dump, repeatable (`--via dump` only) |
 | `--image` | `postgres:<pg-version>` | image for the seed helpers and every branch; must carry the source's extensions, locales and libc, e.g. `postgis/postgis:17-3.5` or `pgvector/pgvector:pg17`. A reference with a digest (`postgres:17@sha256:…`) pins it; the default follows the Docker Hub tag ([Security](security.md#branch-instances)) |
-| `--network` | | Docker network the source is reachable on |
+| `--network` | | Docker network the source, or the backup repository, is reachable on |
 | `--password-env` | `PGPASSWORD` | environment variable holding the source password |
 | `--no-password` | | connect without a password (trust, peer or certificate auth); exclusive with `--password-env` |
 
@@ -240,7 +242,8 @@ that work once, in the seed:
   `CHECKPOINT`; switch to a fresh WAL segment; stop it cleanly.
 - `recover`: the same without the VACUUMs. Branches start without WAL replay,
   but reads may still set hint bits.
-- `off`: leave the seed as `pg_basebackup` wrote it.
+- `off`: leave the seed as `pg_basebackup` wrote it. Refused for
+  `--via restore`, whose archive can only be replayed here.
 
 After the clean stop (`freeze` and `recover`) the WAL segment holding the
 shutdown checkpoint keeps its first pages and the zero-filled rest becomes a
@@ -253,6 +256,9 @@ write of 12-27 ms instead of 46-119 ms). Branch usage counts apparent bytes
 
 `--via dump` seeds end with a clean shutdown anyway; with `freeze` their
 helper runs the VACUUMs first, and unless `off` it trims the WAL the same way.
+`--via restore` seeds replay their archive and settle in the restore helper.
+A replay may take as long as it needs, but one that logs nothing for 10
+minutes fails the seed.
 The source is never touched. The settle server listens on a private socket
 only and ignores the parts of the source's configuration that cannot start in
 a throwaway container; see [Troubleshooting](troubleshooting.md#seeding) for

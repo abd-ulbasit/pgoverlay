@@ -101,7 +101,7 @@ Three pieces keep a branch's cost to what it writes:
   travels as `PGOVERLAY_LAZYRW` in the branch's environment, so a branch picks
   a change up on its next start.
 - **Seed settle** (`internal/pgctl/settle.go`) makes reads write nothing: see
-  [below](#seeding-basebackup-vs-dump).
+  [below](#seeding-basebackup-dump-or-restore).
 - **Copy-up detection** (`internal/cow/fsprobe.go`, `internal/engine/cowfs.go`):
   on a filesystem that reflinks (XFS `reflink=1`, btrfs) the kernel turns a
   copy-up into an extent clone, which is block-level copy-on-write. branchd
@@ -120,9 +120,9 @@ Docker host's `127.0.0.1`: branchd picks a free loopback port and pins it, and
 containers restart with the daemon (`unless-stopped`), so the address survives
 Docker and host restarts.
 
-### Seeding: basebackup vs dump
+### Seeding: basebackup, dump or restore
 
-The seed itself has two methods. `pg_basebackup` (default) is a physical,
+The seed itself has three methods. `pg_basebackup` (default) is a physical,
 crash-consistent copy: fast at size, but it requires `REPLICATION` privilege
 and a physical replication connection, which managed providers (Supabase,
 Neon, RDS, Cloud SQL) don't offer — and, left as it is, it makes every
@@ -132,11 +132,13 @@ copy: a helper container runs `initdb` into the seed volume and pipes
 `pg_dump` from the remote into it, needing only a normal user, optionally
 scoped to schemas (`--dump-schema`). It is slower for large databases (full
 SQL restore, index rebuilds), but the resulting layer is a clean-shutdown
-cluster, so branches skip crash recovery entirely. Either way the seed is
+cluster, so branches skip crash recovery entirely. `--via restore` runs the
+user's own backup tool and replays the archived WAL, without touching the
+source ([Seed from a backup](restore.md)). Either way the seed is
 just a data dir in the source layer — everything downstream (overlay/zfs/csi
 branching, refresh generations, masking) is identical.
 
-After either method the seed is **settled** (`--seed-settle`, default
+After each method the seed is **settled** (`--seed-settle`, default
 `freeze`), on every backend. For a basebackup seed a helper on the branch
 image starts Postgres once on the copy (socket only, with the source's
 preload libraries, archiving, TLS and other settings that cannot start in a
@@ -390,7 +392,7 @@ Kubernetes garbage-collects them if branchd dies mid-seed.
 |---|---|
 | data files | only ever touched **inside containers** (helpers/entrypoints) |
 | host Go code | pure control plane: registry, sagas, driver API calls |
-| seeding | `pg_basebackup` or `pg_dump` helper, runs as the image's `postgres` uid:gid (999:999 Debian, 70:70 Alpine); then the settle helper on the branch image, as the same user |
+| seeding | `pg_basebackup` or `pg_dump` helper, runs as the image's `postgres` uid:gid (999:999 Debian, 70:70 Alpine); then the settle helper on the branch image, as the same user. A backup restore does both in one helper |
 | copy-on-write in the branch | the lazyrw shim, preloaded into the branch's Postgres only (overlay backend) |
 | copy-up probe | a helper with a branch container's privileges, once at branchd startup |
 | masking, credential rotation, diff dumps | exec into the branch (as `postgres` on Docker, as root on Kubernetes) |

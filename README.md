@@ -68,7 +68,7 @@ docker rm -f -v demo-src
 > - **Branch containers are privileged.** On Docker and in Kubernetes hostpath mode every branch container gets `CAP_SYS_ADMIN` with AppArmor unconfined (and seccomp unconfined on Kubernetes), because it mounts its own overlay. Do not give branches to untrusted code. Kubernetes csi mode adds no capabilities. See [docs/security.md](docs/security.md).
 > - **On ext4, a write copies the whole file.** Reads copy nothing, but the first time Postgres writes to a table or index file, OverlayFS copies that file (a segment, up to 1 GiB) into the branch, and that write waits for the copy. Postgres usually writes pages out at a checkpoint, so the wait tends to land on the checkpoint, or on a query that evicts the page, rather than on the `UPDATE` (20 s for a 446 MiB segment on the test host). A branch grows by the segments it writes. Where the volumes live on XFS (`reflink=1`) or btrfs, the copy is an extent clone and a write copies only the blocks it changes: branchd detects this at startup, and `--volume-root` puts the volumes on such a disk on any Docker host ([how](docs/concepts.md#8-clone-or-copy-what-a-copy-up-costs)).
 > - **Linux 4.19 or later for copy-free reads.** Each branch checks at start that its kernel and image can run the lazyrw shim that keeps reads from copying. Where they cannot, the branch copies every table file it opens, as releases before v1.0.0 did, and says so in its log and in the `pgoverlay_branch_cow_mode` metric ([Troubleshooting](docs/troubleshooting.md#a-branch-copies-eagerly)).
-> - **Postgres 14 to 18, Linux containers.** Seeding with `pg_basebackup` needs a `REPLICATION` user and `wal_level=replica` on the source; managed Postgres needs `--via dump`.
+> - **Postgres 14 to 18, Linux containers.** Seeding with `pg_basebackup` needs a `REPLICATION` user and `wal_level=replica` on the source; managed Postgres needs `--via dump`; `--via restore` seeds from a backup and never contacts the source.
 > - **One writer.** The registry is a SQLite file owned by one `branchd`. More replicas give failover through leader election, not more throughput.
 
 ## What you can do with it
@@ -213,7 +213,7 @@ v1.0.0 fixes it without patching Postgres ([#49](https://github.com/abd-ulbasit/
 
 ## How it works
 
-`pgb source add` runs `pg_basebackup` (or `pg_dump` with `--via dump`) in a one-shot helper container and writes the seed into a volume. It then settles the seed once: another helper starts Postgres on the copy (never on the source), which finishes the backup's recovery, runs `VACUUM (FREEZE, ANALYZE)` on every database, and shuts it down cleanly (`--seed-settle`, default `freeze`). That volume becomes the read-only lower layer of every branch of the source.
+`pgb source add` runs `pg_basebackup` (or `pg_dump` with `--via dump`, or [your backup tool's restore](docs/restore.md) with `--via restore`) in a one-shot helper container and writes the seed into a volume. It then settles the seed once: another helper starts Postgres on the copy (never on the source), which finishes the backup's recovery, runs `VACUUM (FREEZE, ANALYZE)` on every database, and shuts it down cleanly (`--seed-settle`, default `freeze`). That volume becomes the read-only lower layer of every branch of the source.
 
 `pgb branch create` makes an empty volume for the branch and starts a stock `postgres` container whose entrypoint mounts the overlay **inside the container**, so the same code works on Colima, Docker Desktop and bare Linux:
 

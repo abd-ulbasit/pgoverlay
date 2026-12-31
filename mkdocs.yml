@@ -23,6 +23,7 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - Ways to use it: usage.md
+  - Seed from a backup: restore.md
   - Reference:
       - Commands and configuration: reference.md
       - REST API: api.md

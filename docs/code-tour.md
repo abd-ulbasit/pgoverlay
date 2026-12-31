@@ -200,7 +200,7 @@ destroyed`, and `failed`, which reset or recover can leave; sources move
 what — `actor` column), **sources** and their generations, **frozen layers**,
 **mask scripts**, **hashed API tokens**, and rotated branch passwords
 encrypted at rest (`crypto.go`). Schema is versioned via `PRAGMA
-user_version`; `schema.go` holds the migration list — currently **v15**
+user_version`; `schema.go` holds the migration list — currently **v16**
 (see `migrations` in `internal/registry/schema.go`). Crucially SQLite is a
 **single writer**: one branchd writes (with HA, the elected leader), and you
 must not run local-mode `pgb` against a registry a `branchd` is using.
@@ -255,6 +255,11 @@ touches data files from the host. `pg_basebackup` is physical/crash-consistent
 RDS/Neon/Supabase that forbid physical replication). `settle.go` (`Settle`)
 then recovers, freezes and cleanly shuts down a basebackup seed in a helper
 on the branch image; the dump script runs the same VACUUM itself.
+`seedrestore.go` (`SeedRestore`) runs the user's restore command, replays the
+archive and settles, in one helper: `restoreScript` is the settle script with
+three hooks filled in, and `fetchWALScript` is what Postgres calls instead of
+the backup's `restore_command`, to tell the end of the archive from an outage
+or a gap.
 
 ### `internal/apiclient` — the Go REST client
 

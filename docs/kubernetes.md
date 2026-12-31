@@ -437,8 +437,10 @@ policy-enforcing CNI such as Calico or Cilium) to lock traffic down:
 - helper pods (`pgoverlay.role=helper`) accept no connections. They are what
   connects to the source when seeding, so `networkPolicy.sourceEgress` (plus
   `networkPolicy.sourcePorts`, default TCP 5432) applies to them: once it is
-  set, helpers may reach only cluster DNS and those peers. Left empty, helper
-  egress is not restricted (seeding has to reach the source somewhere).
+  set, helpers may reach only cluster DNS and those peers. A source added with
+  `--via restore` needs its backup repository there, and port 443 for S3.
+  Left empty, helper egress is not restricted (seeding has to reach the
+  source somewhere).
 
 It is **off by default** so existing installs don't lose connectivity, but is
 recommended on any multi-tenant cluster. See `values.yaml` for the peer-shape
