@@ -12,11 +12,15 @@ import (
 
 // walArchive is a directory of WAL files and the temporary directory
 // fetchWALScript keeps its state in, set up as before_start does it.
-type walArchive struct{ dir, state, data string }
+type walArchive struct {
+	dir, state, data string
+	stall            int // seconds until restore_command counts as hanging
+}
 
 func newWALArchive(t *testing.T, command string, segmentsPerLog int, files ...string) walArchive {
 	t.Helper()
-	a := walArchive{dir: t.TempDir(), state: t.TempDir(), data: t.TempDir()}
+	// long, so that a busy machine is not taken for a hang
+	a := walArchive{dir: t.TempDir(), state: t.TempDir(), data: t.TempDir(), stall: 60}
 	if err := os.MkdirAll(filepath.Join(a.data, "pg_wal", ".pgoverlay"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +56,7 @@ func (a walArchive) run(t *testing.T, args ...string) (exit int, out string) {
 	t.Helper()
 	cmd := exec.Command("sh", append([]string{filepath.Join(a.state, "fetch-wal")}, args...)...)
 	cmd.Dir = a.data
-	cmd.Env = append(os.Environ(), "PGDATA="+a.data, "PGB_SETTLE_STALL=2", "PATH="+a.state+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "PGDATA="+a.data, fmt.Sprintf("PGB_SETTLE_STALL=%d", a.stall), "PATH="+a.state+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// some timeouts kill only the shell; what it started keeps the pipe open
 	cmd.WaitDelay = time.Second
 	b, err := cmd.CombinedOutput()
@@ -60,6 +64,15 @@ func (a walArchive) run(t *testing.T, args ...string) (exit int, out string) {
 		t.Fatal(err)
 	}
 	return cmd.ProcessState.ExitCode(), string(b)
+}
+
+// deliver runs the script for a segment that is in the archive. Without a
+// delivery the script passes every later failure on as it is.
+func (a walArchive) deliver(t *testing.T, file, path string) {
+	t.Helper()
+	if exit, out := a.run(t, file, path, seg(1)); exit != 0 {
+		t.Fatalf("%s was not delivered: exit %d: %s", file, exit, out)
+	}
 }
 
 func (a walArchive) has(name string) bool {
@@ -99,7 +112,7 @@ func TestFetchWALFirstFailurePassesThrough(t *testing.T) {
 func TestFetchWALEndOfArchive(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, cpCommand, 256, seg(1), seg(2))
-	a.run(t, seg(2), "x", seg(1))
+	a.deliver(t, seg(2), "x")
 	exit, out := a.run(t, seg(3), "x", seg(1))
 	if exit != 1 || strings.Contains(out, "gap") || strings.Contains(out, "stopped") {
 		t.Fatalf("exit %d: %s", exit, out)
@@ -116,11 +129,11 @@ func TestFetchWALEndOfArchive(t *testing.T) {
 func TestFetchWALCommandWithDataDirectory(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, `cp "ARCHIVE/%f" "$PGDATA/%p"`, 256, seg(1), seg(3))
-	a.run(t, seg(1), "x", seg(1))
+	a.deliver(t, seg(1), "x")
 	if exit, out := a.run(t, seg(2), "x", seg(1)); exit != 200 || !strings.Contains(out, "gap") {
 		t.Errorf("gap: exit %d: %s", exit, out)
 	}
-	a.run(t, seg(3), "x", seg(1))
+	a.deliver(t, seg(3), "x")
 	if exit, out := a.run(t, seg(4), "x", seg(1)); exit != 1 {
 		t.Errorf("end of the archive: exit %d: %s", exit, out)
 	}
@@ -131,7 +144,7 @@ func TestFetchWALCommandWithDataDirectory(t *testing.T) {
 func TestFetchWALSegmentInDataDirectory(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, cpCommand, 256, seg(2), seg(4))
-	a.run(t, seg(2), "x", seg(1))
+	a.deliver(t, seg(2), "x")
 	if err := os.WriteFile(filepath.Join(a.data, "pg_wal", seg(3)), []byte("wal"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +176,7 @@ func TestFetchWALGap(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			a := newWALArchive(t, cpCommand, tc.perLog, seg(2), tc.there)
-			a.run(t, seg(2), "x", seg(1))
+			a.deliver(t, seg(2), "x")
 			exit, out := a.run(t, tc.missing, "x", seg(1))
 			want := "pgoverlay: the archive has a gap: " + tc.missing + " is missing, but " + tc.there + " is there\n"
 			if gap := exit == 200 && strings.HasSuffix(out, want); gap != tc.wantGap {
@@ -188,7 +201,7 @@ func TestFetchWALLongGap(t *testing.T) {
 			a := newWALArchive(t, fmt.Sprintf(
 				`f=%%f; n=$(( 0x${f#????????????????} + 256 * 0x$(expr $f : '........\(........\)') )); if [ $n = 2 ] || { [ $n -ge %d ] && [ $n -lt %d ]; }; then echo wal > "%%p"; else exit 1; fi`,
 				first, first+tc.tail), 256)
-			a.run(t, seg(2), "x", seg(1))
+			a.deliver(t, seg(2), "x")
 			if exit, out := a.run(t, seg(3), "x", seg(1)); exit != 200 || !strings.Contains(out, "the archive has a gap: "+seg(3)+" is missing") {
 				t.Fatalf("exit %d: %s", exit, out)
 			}
@@ -221,7 +234,7 @@ func TestFetchWALTimelineGap(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			a.run(t, seg(1), "x", seg(1))
+			a.deliver(t, seg(1), "x")
 			exit, out := a.run(t, tc.file, "x", seg(1))
 			if gap := exit == 200 && strings.Contains(out, "the archive has a gap: "+tc.file+" is missing, but "+tc.archive[len(tc.archive)-1]+" is there"); gap != tc.wantGap {
 				t.Fatalf("exit %d: %s", exit, out)
@@ -237,7 +250,7 @@ func TestFetchWALTimelineGap(t *testing.T) {
 func TestFetchWALGapThatCloses(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, cpCommand, 256, seg(2), seg(4))
-	a.run(t, seg(2), "x", seg(1))
+	a.deliver(t, seg(2), "x")
 	late := filepath.Join(a.dir, seg(3))
 	script := "#!/bin/sh\necho late > " + late + "\n"
 	if err := os.WriteFile(filepath.Join(a.state, "sleep"), []byte(script), 0o755); err != nil {
@@ -254,7 +267,7 @@ func TestFetchWALGapThatCloses(t *testing.T) {
 func TestFetchWALOutage(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, `test ! -e ARCHIVE/down || { echo "no route to host" >&2; exit 9; }; `+cpCommand, 256, seg(1), seg(2))
-	a.run(t, seg(1), "x", seg(1))
+	a.deliver(t, seg(1), "x")
 	a.put(t, "down")
 	for _, file := range []string{seg(2), "00000002.history"} {
 		exit, out := a.run(t, file, "x", seg(1))
@@ -272,7 +285,7 @@ func TestFetchWALOutage(t *testing.T) {
 func TestFetchWALPassingFailure(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, `if [ -e ARCHIVE/flaky ]; then rm ARCHIVE/flaky; exit 9; fi; `+cpCommand, 256, seg(1), seg(2))
-	a.run(t, seg(1), "x", seg(1))
+	a.deliver(t, seg(1), "x")
 	a.put(t, "flaky")
 	if exit, out := a.run(t, seg(2), "x", seg(1)); exit != 0 {
 		t.Fatalf("exit %d: %s", exit, out)
@@ -282,7 +295,7 @@ func TestFetchWALPassingFailure(t *testing.T) {
 func TestFetchWALPassesOtherStatusesOn(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, `case %f in *2) exit 127 ;; *3) exit 1 ;; *) cp "ARCHIVE/%f" "%p" ;; esac`, 256, seg(1))
-	a.run(t, seg(1), "x", seg(1))
+	a.deliver(t, seg(1), "x")
 	// "command not found" is fatal to Postgres as it is
 	if exit, _ := a.run(t, seg(2), "x", seg(1)); exit != 127 {
 		t.Errorf("exit %d, want 127", exit)
@@ -312,7 +325,7 @@ func TestFetchWALOutageBehindACache(t *testing.T) {
 test ! -e ARCHIVE/down || exit 9
 cp "ARCHIVE/%f" "%p" && mkdir -p "$cache" && cp "ARCHIVE/%f" "$cache/"`
 	a := newWALArchive(t, command, 256, seg(1), seg(2))
-	a.run(t, seg(1), "pg_wal/RECOVERYXLOG", seg(1))
+	a.deliver(t, seg(1), "pg_wal/RECOVERYXLOG")
 	a.put(t, "down")
 	if exit, out := a.run(t, seg(2), "pg_wal/RECOVERYXLOG", seg(1)); exit != 200 || !strings.Contains(out, "stopped answering") {
 		t.Fatalf("exit %d: %s", exit, out)
@@ -339,14 +352,15 @@ func TestFetchWALHangs(t *testing.T) {
 			t.Parallel()
 			a := newWALArchive(t, `case %f in `+tc.hangs+`) `+tc.how+` ;; esac; `+cpCommand, 256, seg(1), seg(2))
 			if tc.args[0] != seg(1) {
-				a.run(t, seg(2), "x", seg(1))
+				a.deliver(t, seg(2), "x")
 			}
+			a.stall = 5
 			start := time.Now()
 			exit, out := a.run(t, tc.args...)
 			if took := time.Since(start); took > 40*time.Second {
 				t.Errorf("took %s: the command ran to its end", took)
 			}
-			if want := "restore_command did not finish within 2 seconds for " + tc.hangs; exit != 200 || !strings.Contains(out, want) {
+			if want := "restore_command did not finish within 5 seconds for " + tc.hangs; exit != 200 || !strings.Contains(out, want) {
 				t.Errorf("exit %d, want 200 and %q:\n%s", exit, want, out)
 			}
 		})
@@ -358,7 +372,7 @@ func TestFetchWALHangs(t *testing.T) {
 func TestFetchWALKilledLookUp(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, `case %f in `+seg(4)+`) kill -9 $$ ;; esac; `+cpCommand, 256, seg(1), seg(2), seg(4))
-	a.run(t, seg(2), "x", seg(1))
+	a.deliver(t, seg(2), "x")
 	if exit, out := a.run(t, seg(3), "x", seg(1)); exit != 200 || !strings.Contains(out, "was killed or could not run (exit 137) for "+seg(4)) {
 		t.Errorf("exit %d:\n%s", exit, out)
 	}
@@ -369,7 +383,7 @@ func TestFetchWALKilledLookUp(t *testing.T) {
 func TestFetchWALSearchShowsProgress(t *testing.T) {
 	t.Parallel()
 	a := newWALArchive(t, cpCommand, 256, seg(1))
-	a.run(t, seg(1), "x", seg(1))
+	a.deliver(t, seg(1), "x")
 	if _, out := a.run(t, seg(2), "x", seg(1)); strings.Count(out, ".") < 90 {
 		t.Errorf("fewer than 90 signs of life in about 100 fetches:\n%s", out)
 	}
