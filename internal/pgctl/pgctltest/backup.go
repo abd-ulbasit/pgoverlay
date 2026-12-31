@@ -173,7 +173,9 @@ func (r *BackupRig) Backup(t *testing.T, ctx context.Context) {
 		r.Source(t, ctx, `wal-g backup-push "$PGDATA"`)
 		return
 	}
-	r.Source(t, ctx, "pgbackrest --type=full --start-fast backup")
+	// pgBackRest notes the end of a backup in whole seconds and takes a
+	// backup for a target only if it ended in an earlier one.
+	r.Source(t, ctx, "pgbackrest --type=full --start-fast backup && sleep 1.1")
 }
 
 // Now is the source's clock in the form pgBackRest's --target and Postgres's
