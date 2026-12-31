@@ -47,6 +47,8 @@ lazyrw_selftest() {
   mkdir -p "$st/lower" "$st/upper" "$st/work" "$st/merged" || return 1
   printf %s "$lazyrw_lower" > "$st/lower/f" || return 1
   mount -t overlay overlay -o "lowerdir=$st/lower,upperdir=$st/upper,workdir=$st/work" "$st/merged" || return 1
+  # writing the file the group reads is the test
+  # shellcheck disable=SC2094
   got=$({ lazyrw_selftest_write "$st/merged/f" && cat; } <"$st/merged/f") || got=
   umount "$st/merged" || :
   rm -rf "$st" || :
