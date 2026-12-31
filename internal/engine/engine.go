@@ -62,6 +62,9 @@ type Engine struct {
 	// copyUp is the last copy-up probe's result (DetectCopyUp); nil until
 	// one has measured. BranchUsage picks its measurement by it.
 	copyUp atomic.Pointer[cow.ProbeResult]
+	// seedRestore is pgctl.SeedRestore. It is a field so tests can check what
+	// the engine hands it and does with its result without a real restore.
+	seedRestore func(context.Context, runtime.Driver, pgctl.SeedRestoreSpec) (string, error)
 }
 
 // parentStepTimeout bounds a parent-affecting step (stopping a freeze or
@@ -149,7 +152,7 @@ func New(reg *registry.Registry, drv runtime.Driver, defaultImage string, opts .
 
 // NewWithPlanner selects the copy-on-write backend (branchd --cow).
 func NewWithPlanner(reg *registry.Registry, drv runtime.Driver, defaultImage string, planner cow.Planner, opts ...Option) *Engine {
-	e := &Engine{reg: reg, drv: drv, defaultImage: defaultImage, planner: planner}
+	e := &Engine{reg: reg, drv: drv, defaultImage: defaultImage, planner: planner, seedRestore: pgctl.SeedRestore}
 	for _, o := range opts {
 		o(e)
 	}
@@ -289,20 +292,95 @@ func WithSeedSettle(m pgctl.SettleMode) Option {
 	return func(e *Engine) { e.seedSettle = m }
 }
 
-// seedSource runs the source's seeding method (pg_basebackup or pg_dump,
-// per Source.SeedVia) into the given layer, then settles it (see
-// pgctl.Settle; the dump helper settles in place). Backend-neutral: the
-// layer is resolved through seedTarget (overlay volume, zfs mountpoint, csi
-// PVC), and every backend gains from a settled seed: branches start from a
-// clean shutdown instead of replaying the backup's WAL, and their reads do
-// not write.
-func (e *Engine) seedSource(ctx context.Context, s *registry.Source, layer, password string) error {
+// SeedOption passes a seed something that is used once and never stored.
+type SeedOption func(*seedOptions)
+
+type seedOptions struct{ restoreEnv map[string]string }
+
+// WithRestoreEnv gives a restore seed the environment of its restore command:
+// the backup repository's settings and credentials. It reaches the seed helper
+// and nothing else: not the registry, the journal or the log.
+func WithRestoreEnv(env map[string]string) SeedOption {
+	return func(o *seedOptions) { o.restoreEnv = env }
+}
+
+func applySeedOptions(opts []SeedOption) seedOptions {
+	var o seedOptions
+	for _, f := range opts {
+		f(&o)
+	}
+	return o
+}
+
+// restoreSpec is what seeding (and validating) a restore source into layer
+// takes. There is no source server, so the connection fields stay empty.
+func (e *Engine) restoreSpec(s *registry.Source, layer, owner string, o seedOptions) pgctl.SeedRestoreSpec {
+	vol, kind := e.seedTarget(layer)
+	return pgctl.SeedRestoreSpec{
+		SeedSpec: pgctl.SeedSpec{
+			Image: e.image(s), Volume: vol, MountKind: kind, Network: s.Network,
+			User: s.ConnUser, Settle: e.seedSettle, Owner: owner,
+		},
+		Database: s.ConnDB, Command: s.RestoreCommand, Env: o.restoreEnv,
+	}
+}
+
+// invalidSpec is a refusal of source settings, before anything exists.
+func invalidSpec(msg string) error {
+	return fmt.Errorf("%w: %s", pgctl.ErrInvalidSpec, msg)
+}
+
+const noSourceServer = "there is no source server to connect to"
+
+// validateNewSource rejects settings that can never seed, including ones that
+// belong to another seeding method: silently ignoring them would leave the
+// caller thinking they took effect.
+func (e *Engine) validateNewSource(s *registry.Source, password string, o seedOptions) error {
+	if s.SeedVia == registry.SeedViaRestore {
+		switch {
+		case s.ConnHost != "":
+			return invalidSpec("a restore source takes no host: " + noSourceServer)
+		case s.ConnPort != 0:
+			return invalidSpec("a restore source takes no port: " + noSourceServer)
+		case password != "":
+			return invalidSpec("a restore source takes no password: " + noSourceServer)
+		case len(s.DumpSchemas) > 0:
+			return invalidSpec("a restore source takes no dump schemas: a physical backup is restored whole")
+		case s.Image == "":
+			return invalidSpec("--via restore needs an image that holds the backup tool and the source's extensions (--image)")
+		}
+		return e.restoreSpec(s, e.planner.SourceLayerName(s.Name, 1), "", o).Validate()
+	}
+	if s.RestoreCommand != "" {
+		return invalidSpec("a restore command is only valid with via=restore")
+	}
+	if len(o.restoreEnv) > 0 {
+		return invalidSpec("a restore environment is only valid with via=restore")
+	}
+	return pgctl.SeedDumpSpec{
+		SeedSpec: pgctl.SeedSpec{Host: s.ConnHost, Port: s.ConnPort, User: s.ConnUser},
+		Schemas:  s.DumpSchemas,
+	}.Validate()
+}
+
+// seedSource runs the source's seeding method (pg_basebackup, pg_dump or a
+// backup restore, per Source.SeedVia) into the given layer, then settles it
+// (see pgctl.Settle; the dump and restore helpers settle in place).
+// Backend-neutral: the layer is resolved through seedTarget (overlay volume,
+// zfs mountpoint, csi PVC), and every backend gains from a settled seed:
+// branches start from a clean shutdown instead of replaying the backup's WAL,
+// and their reads do not write. restoredTo is set by restore seeds only (see
+// registry.Source.RestoredTo).
+func (e *Engine) seedSource(ctx context.Context, s *registry.Source, layer, password string, o seedOptions) (restoredTo string, err error) {
 	seedVol, seedKind := e.seedTarget(layer)
 	// the seed's files belong to the image's own postgres user (999 in the
 	// Debian images, 70 in the Alpine ones), which branches run as
 	owner, err := pgctl.DetectOwner(ctx, e.drv, e.image(s))
 	if err != nil {
-		return err
+		return "", err
+	}
+	if s.SeedVia == registry.SeedViaRestore {
+		return e.seedRestore(ctx, e.drv, e.restoreSpec(s, layer, owner, o))
 	}
 	spec := pgctl.SeedSpec{
 		Image: e.image(s), Volume: seedVol, MountKind: seedKind, Network: s.Network,
@@ -310,28 +388,28 @@ func (e *Engine) seedSource(ctx context.Context, s *registry.Source, layer, pass
 		Settle: e.seedSettle, Owner: owner,
 	}
 	if s.SeedVia == registry.SeedViaDump {
-		return pgctl.SeedDump(ctx, e.drv, pgctl.SeedDumpSpec{
+		return "", pgctl.SeedDump(ctx, e.drv, pgctl.SeedDumpSpec{
 			SeedSpec: spec, Database: s.ConnDB, Schemas: s.DumpSchemas,
 		})
 	}
 	if err := pgctl.Seed(ctx, e.drv, spec); err != nil {
-		return err
+		return "", err
 	}
-	return pgctl.Settle(ctx, e.drv, spec)
+	return "", pgctl.Settle(ctx, e.drv, spec)
 }
 
-// AddSource registers a source and seeds it from the given live Postgres.
-func (e *Engine) AddSource(ctx context.Context, s *registry.Source, password string) error {
+// AddSource registers a source and seeds it from the given live Postgres, or
+// for a restore source from a backup (then password is empty and opts carry
+// the restore command's environment). On success s.RestoredTo is set.
+func (e *Engine) AddSource(ctx context.Context, s *registry.Source, password string, opts ...SeedOption) error {
 	if err := validateSourceName(s.Name); err != nil {
 		return err
 	}
-	// reject unusable connection settings (empty host, bad port or sslmode,
-	// unstorable schema patterns) before any row or layer exists
-	conn := pgctl.SeedDumpSpec{
-		SeedSpec: pgctl.SeedSpec{Host: s.ConnHost, Port: s.ConnPort, User: s.ConnUser},
-		Schemas:  s.DumpSchemas,
-	}
-	if err := conn.Validate(); err != nil {
+	o := applySeedOptions(opts)
+	// reject unusable settings (empty host, bad port or sslmode, unstorable
+	// schema patterns, a restore that can never run) before any row or layer
+	// exists
+	if err := e.validateNewSource(s, password, o); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	s.Volume = e.planner.SourceLayerName(s.Name, 1)
@@ -346,21 +424,26 @@ func (e *Engine) AddSource(ctx context.Context, s *registry.Source, password str
 			e.reg.SetSourceStateCtx(ctx, s.ID, registry.SourceFailed, "source layer create failed"), "source", s.Name)
 		return err
 	}
-	if err := e.seedSource(ctx, s, s.Volume, password); err != nil {
+	restoredTo, err := e.seedSource(ctx, s, s.Volume, password, o)
+	if err != nil {
 		e.logCompensationErr("undo", "add source: remove source layer after seed failed",
 			e.removeSourceLayer(context.WithoutCancel(ctx), s.Volume), "source", s.Name, "volume", s.Volume)
 		e.logCompensationErr("transition", "add source: mark source failed after seed failed",
 			e.reg.SetSourceStateCtx(ctx, s.ID, registry.SourceFailed, failureReason(err)), "source", s.Name)
 		return fmt.Errorf("seed source %q: %w", s.Name, err)
 	}
-	return e.reg.SetSourceStateCtx(ctx, s.ID, registry.SourceReady, "seed complete")
+	if err := e.reg.SetSourceStateCtx(ctx, s.ID, registry.SourceReady, "seed complete", registry.WithRestoredTo(restoredTo)); err != nil {
+		return err
+	}
+	s.RestoredTo = restoredTo
+	return nil
 }
 
 // RefreshSource re-seeds a source into a fresh generation volume. Existing
 // branches keep the volume they were created from; only new branches see the
 // new generation. The previous generation's volume is GC'd once no live
 // branch references it. A failed seed leaves the current generation intact.
-func (e *Engine) RefreshSource(ctx context.Context, name, password string) error {
+func (e *Engine) RefreshSource(ctx context.Context, name, password string, opts ...SeedOption) error {
 	src, err := e.reg.GetSourceByName(name)
 	if err != nil {
 		return err
@@ -368,7 +451,30 @@ func (e *Engine) RefreshSource(ctx context.Context, name, password string) error
 	if src.State != registry.SourceReady {
 		return fmt.Errorf("source %q is %s, not ready", name, src.State)
 	}
+	// Two refreshes would build the same generation. Docker refuses the second
+	// volume; a directory on a Kubernetes node is simply there already, and
+	// the loser's clean-up would take it from under the winner.
+	done, ok := e.rs.tryClaim(sourceClaim(src.ID))
+	if !ok {
+		return fmt.Errorf("source %q is being refreshed already, not ready for another refresh", name)
+	}
+	defer done()
+	o := applySeedOptions(opts)
+	restore := src.SeedVia == registry.SeedViaRestore
+	switch {
+	case !restore && len(o.restoreEnv) > 0:
+		return fmt.Errorf("refresh source %q: %w", name, invalidSpec("the source is not restored from a backup, so it takes no restore environment"))
+	case restore && password != "":
+		return fmt.Errorf("refresh source %q: %w", name, invalidSpec("a restore source takes no password: "+noSourceServer+" (pgb: pass --no-password or --restore-env-file)"))
+	}
 	newVol := e.planner.SourceLayerName(name, src.Generation+1)
+	// this environment may differ from the one the source was added with, so
+	// it is checked again, before there is a layer to clean up
+	if restore {
+		if err := e.restoreSpec(src, newVol, "", o).Validate(); err != nil {
+			return fmt.Errorf("refresh source %q: %w", name, err)
+		}
+	}
 	// claim the next generation before creating it: nothing names it until
 	// BumpSourceGeneration, and reconcile's volume GC must not take it while
 	// it is being seeded. The claim is a registry column, so it also holds
@@ -384,14 +490,15 @@ func (e *Engine) RefreshSource(ctx context.Context, name, password string) error
 		release()
 		return err
 	}
-	if err := e.seedSource(ctx, src, newVol, password); err != nil {
+	restoredTo, err := e.seedSource(ctx, src, newVol, password, o)
+	if err != nil {
 		e.logCompensationErr("undo", "refresh source: remove new generation layer after seed failed",
 			e.removeSourceLayer(context.WithoutCancel(ctx), newVol), "source", name, "volume", newVol)
 		release()
 		return fmt.Errorf("refresh source %q: %w", name, err)
 	}
 	oldVol := src.Volume
-	if err := e.reg.BumpSourceGenerationCtx(ctx, src.ID, newVol); err != nil {
+	if err := e.reg.BumpSourceGenerationCtx(ctx, src.ID, newVol, registry.WithRestoredTo(restoredTo)); err != nil {
 		return err
 	}
 	e.gcSourceVolume(ctx, src.ID, oldVol)

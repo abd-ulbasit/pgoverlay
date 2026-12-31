@@ -47,6 +47,12 @@ func TestCommandTree(t *testing.T) {
 	if f, _, _ := root.Find([]string{"source", "add"}); f.Flags().Lookup("image") == nil {
 		t.Fatal("source add --image flag missing")
 	}
+	add, _, _ := root.Find([]string{"source", "add"})
+	refresh, _, _ := root.Find([]string{"source", "refresh"})
+	if add.Flags().Lookup("restore-command") == nil || add.Flags().Lookup("restore-env-file") == nil ||
+		refresh.Flags().Lookup("restore-env-file") == nil || !strings.Contains(add.Long, "\n  restore ") {
+		t.Fatal("restore flags or help missing")
+	}
 	// help renders without side effects
 	var buf bytes.Buffer
 	root.SetOut(&buf)

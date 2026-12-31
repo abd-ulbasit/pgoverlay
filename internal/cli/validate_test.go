@@ -89,7 +89,7 @@ func TestSourceAddRejectsUnknownVia(t *testing.T) {
 				localMode(t)
 			}
 			_, err := runErr(t, args...)
-			wantErr(t, err, "invalid --via", `"basebackup"`, `"dump"`)
+			wantErr(t, err, "invalid --via", `"basebackup"`, `"dump"`, `"restore"`)
 		}
 	}
 }

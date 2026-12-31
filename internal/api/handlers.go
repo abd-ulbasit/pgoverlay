@@ -211,6 +211,7 @@ func sourceJSON(s *registry.Source) Source {
 		User: s.ConnUser, Database: s.ConnDB, Network: s.Network,
 		Via: s.SeedVia, DumpSchemas: s.DumpSchemas, Image: s.Image,
 		State: string(s.State), Generation: s.Generation, CreatedAt: s.CreatedAt,
+		RestoreCommand: s.RestoreCommand, RestoredTo: s.RestoredTo,
 	}
 }
 
@@ -258,11 +259,17 @@ func (s *Server) createSource(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if req.Name == "" || strings.TrimSpace(req.Host) == "" {
+	// a restore source has no server, so it needs no host and gets no port
+	restore := req.Via == registry.SeedViaRestore
+	switch {
+	case !restore && (req.Name == "" || strings.TrimSpace(req.Host) == ""):
 		writeError(w, http.StatusBadRequest, "name and host are required")
 		return
+	case req.Name == "":
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
 	}
-	if req.Port == 0 {
+	if req.Port == 0 && !restore {
 		req.Port = 5432
 	}
 	if req.User == "" {
@@ -274,9 +281,9 @@ func (s *Server) createSource(w http.ResponseWriter, r *http.Request) {
 	if req.Via == "" {
 		req.Via = registry.SeedViaBasebackup
 	}
-	if req.Via != registry.SeedViaBasebackup && req.Via != registry.SeedViaDump {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid via %q: want %q or %q",
-			req.Via, registry.SeedViaBasebackup, registry.SeedViaDump))
+	if req.Via != registry.SeedViaBasebackup && req.Via != registry.SeedViaDump && !restore {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid via %q: want %q, %q or %q",
+			req.Via, registry.SeedViaBasebackup, registry.SeedViaDump, registry.SeedViaRestore))
 		return
 	}
 	if len(req.DumpSchemas) > 0 && req.Via != registry.SeedViaDump {
@@ -287,8 +294,9 @@ func (s *Server) createSource(w http.ResponseWriter, r *http.Request) {
 		Name: req.Name, PGVersion: req.PGVersion, ConnHost: req.Host,
 		ConnPort: req.Port, ConnUser: req.User, ConnDB: req.Database, Network: req.Network,
 		SeedVia: req.Via, DumpSchemas: req.DumpSchemas, Image: req.Image,
+		RestoreCommand: req.RestoreCommand,
 	}
-	if err := s.eng.AddSource(r.Context(), src, req.Password); err != nil {
+	if err := s.eng.AddSource(r.Context(), src, req.Password, engine.WithRestoreEnv(req.RestoreEnv)); err != nil {
 		writeEngineError(w, r, err)
 		return
 	}
@@ -327,7 +335,7 @@ func (s *Server) refreshSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if err := s.eng.RefreshSource(r.Context(), name, req.Password); err != nil {
+	if err := s.eng.RefreshSource(r.Context(), name, req.Password, engine.WithRestoreEnv(req.RestoreEnv)); err != nil {
 		writeEngineError(w, r, err)
 		return
 	}
