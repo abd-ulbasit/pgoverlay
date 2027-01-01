@@ -236,6 +236,26 @@ func waitReleasePodsReady(t *testing.T, kc, ns string, timeout time.Duration) {
 	}
 }
 
+// waitNoManagedPods waits until no pgoverlay-managed pod is left in ns. The last
+// helper can still be listed for a moment: branchd deletes a finished helper pod
+// without waiting for it to go. A pod that stays past timeout is a real leftover.
+func waitNoManagedPods(t *testing.T, kc, ns string, timeout time.Duration) {
+	t.Helper()
+	start := time.Now()
+	for {
+		out := strings.TrimSpace(run(t, "kubectl", "--kubeconfig", kc, "-n", ns,
+			"get", "pods", "-l", "pgoverlay.managed=true", "-o", "name"))
+		if out == "" {
+			t.Logf("no pgoverlay-managed pod left after %s", time.Since(start))
+			return
+		}
+		if time.Since(start) > timeout {
+			t.Fatalf("leftover pgoverlay-managed pods %s after destroy: %s", timeout, out)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 // portForward starts kubectl port-forward to target ("svc/pgoverlay-api", or
 // "pod/<name>") on a random local port and returns the base URL once the
 // forward is listening. Wait for the pod behind target to be Ready first
@@ -468,10 +488,7 @@ func TestHelmDeployEndToEnd(t *testing.T) {
 	if !t.Run("RestoreFromBackup", func(t *testing.T) { testRestoreFromBackup(t, kc, base) }) {
 		t.FailNow() // before the uninstall below takes the evidence along
 	}
-	if out := strings.TrimSpace(run(t, "kubectl", "--kubeconfig", kc, "-n", helmNS,
-		"get", "pods", "-l", "pgoverlay.managed=true", "-o", "name")); out != "" {
-		t.Errorf("leftover pgoverlay-managed pods after destroy: %s", out)
-	}
+	waitNoManagedPods(t, kc, helmNS, time.Minute)
 
 	run(t, "kubectl", "--kubeconfig", kc, "-n", helmNS, "delete", "pod", sourcePod, "--wait")
 	run(t, "helm", "--kubeconfig", kc, "uninstall", release, "-n", helmNS, "--wait")
